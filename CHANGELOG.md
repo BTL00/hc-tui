@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- **A slow or unreachable machine no longer freezes hc-tui.** Every change any terminal reported (agents
+  report several a second) made hc-tui read the terminal list and each machine's layout while drawing and
+  typing waited. The core waits up to 3 s for each connected machine in that list, and a layout read from
+  a machine on a bad link took up to 6 s (20 s when it never answered), so a slow machine held every
+  keystroke for seconds. These calls, and attaching panes, are now asked in the background: one question
+  per machine at a time, a pause after a slow answer, and the last answer shown until a new one comes.
+- **The sidebar says which machine is slow.** A connected machine whose last answer took over 1.5 s shows
+  `slow 3.1s`; one that did not answer shows `stale 25s` (how old what you see is). Its terminals and tabs
+  stay as they were instead of disappearing from the list, also while it is `connecting` again.
+- A pane on a slow machine shows `attaching… 3s` until its screen comes; what you type meanwhile is sent
+  once it is attached. Other panes do not wait for it.
+- Terminal states (working, done, waiting) change at once from the core's events, not only when the next
+  list comes.
+- Splitting or adding a tab changes the layout from the copy already read (one round trip less to that
+  machine; a copy that is out of date is read again).
+
 ## 1.0.3
 
 - **Choose the machine for a new workspace.** `prefix N` shows the machine the workspace will be made on:

@@ -35,10 +35,60 @@ pub enum Incoming {
     Stream { channel: u32, data: Vec<u8> },
     /// The core ended an attach channel (reason JSON when it gave one).
     Closed { channel: u32, reason: Option<Value> },
-    /// Something changed (event, heartbeat, missed): refresh the list.
+    /// The answer to a `Conn::call_async`. It comes through the same queue as
+    /// the stream frames, in the order the core sent them, so an attach's
+    /// answer is always seen before the first bytes on its channel.
+    Reply {
+        id: u64,
+        result: std::result::Result<Value, String>,
+    },
+    /// A notification on the control connection: refresh the list.
     Changed,
+    /// A line from the event stream.
+    Event(Event),
     /// A connection to the core ended.
     Lost(String),
+}
+
+/// One line of `events.subscribe`, as much as the app needs of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Event {
+    /// The event's `type` (status, title, created, doc...), or `heartbeat`,
+    /// `missed`, `snapshot` (the subscribe answer) and `unknown`.
+    pub kind: String,
+    /// The terminal it is about (`t7`, or `machine/t7` for another machine's).
+    pub terminal: Option<String>,
+    pub data: Value,
+}
+
+impl Event {
+    pub fn parse(line: &str) -> Event {
+        let unknown = || Event {
+            kind: "unknown".into(),
+            terminal: None,
+            data: Value::Null,
+        };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return unknown();
+        };
+        if v.get("result").is_some() || v.get("error").is_some() {
+            return Event {
+                kind: "snapshot".into(),
+                ..unknown()
+            };
+        }
+        let params = &v["params"];
+        let kind = match v["method"].as_str() {
+            Some("event") => params["type"].as_str().unwrap_or("unknown"),
+            Some(other) => other,
+            None => "unknown",
+        };
+        Event {
+            kind: kind.to_string(),
+            terminal: params["terminal"].as_str().map(str::to_string),
+            data: params["data"].clone(),
+        }
+    }
 }
 
 /// Where the `hc` binary is: `HC_TUI_HC`, then `hc` on PATH, then the default
@@ -107,7 +157,13 @@ fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
     Some((channel, header[4], payload))
 }
 
-type Pending = Arc<Mutex<HashMap<u64, mpsc::Sender<Value>>>>;
+/// Who waits for an answer: a blocking `call`, or the app loop (`call_async`).
+enum Waiter {
+    Blocking(mpsc::Sender<Value>),
+    Post,
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Waiter>>>;
 
 /// The framed connection: RPC calls plus attach streams.
 pub struct Conn {
@@ -155,8 +211,19 @@ impl Conn {
                         if let Some(id) = msg.get("id").and_then(Value::as_u64)
                             && (msg.get("result").is_some() || msg.get("error").is_some())
                         {
-                            if let Some(waiter) = thread_pending.lock().unwrap().remove(&id) {
-                                let _ = waiter.send(msg);
+                            let waiter = thread_pending.lock().unwrap().remove(&id);
+                            match waiter {
+                                Some(Waiter::Blocking(w)) => {
+                                    let _ = w.send(msg);
+                                }
+                                Some(Waiter::Post) => {
+                                    let result = match msg.get("error") {
+                                        Some(err) => Err(describe_error(err)),
+                                        None => Ok(msg["result"].clone()),
+                                    };
+                                    let _ = tx.send(Incoming::Reply { id, result });
+                                }
+                                None => {}
                             }
                         } else {
                             let _ = tx.send(Incoming::Changed);
@@ -196,11 +263,26 @@ impl Conn {
         let _ = w.flush();
     }
 
+    /// One JSON-RPC call that does not wait: its answer comes to the app loop
+    /// as `Incoming::Reply` with the id returned here. The core answers calls
+    /// on a framed connection independently, so a slow machine's answer does
+    /// not hold up the others.
+    pub fn call_async(&self, method: &str, params: Value) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending.lock().unwrap().insert(id, Waiter::Post);
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        self.send(0, DATA, req.to_string().as_bytes());
+        id
+    }
+
     /// One JSON-RPC call; waits for its reply.
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        self.pending
+            .lock()
+            .unwrap()
+            .insert(id, Waiter::Blocking(tx));
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send(0, DATA, req.to_string().as_bytes());
         let reply = rx.recv_timeout(CALL_TIMEOUT).map_err(|_| {
@@ -231,7 +313,7 @@ pub fn describe_error(err: &Value) -> String {
 }
 
 /// The plain connection carrying `events.subscribe`: every line after the
-/// reply is a notification, and each one just means "refresh".
+/// reply is a notification (an event, a heartbeat every 15 s, or `missed`).
 pub struct Events {
     child: Child,
     _stdin: ChildStdin,
@@ -249,10 +331,7 @@ impl Events {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
                 let Ok(line) = line else { break };
-                if line.contains("\"heartbeat\"") {
-                    continue;
-                }
-                let _ = tx.send(Incoming::Changed);
+                let _ = tx.send(Incoming::Event(Event::parse(&line)));
             }
             let _ = tx.send(Incoming::Lost("lost the core (event stream)".into()));
         });
@@ -266,5 +345,25 @@ impl Events {
 impl Drop for Events {
     fn drop(&mut self) {
         let _ = self.child.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_are_read_for_what_they_change() {
+        let status = r#"{"jsonrpc":"2.0","method":"event","params":{"data":{"records":{},"reported":true,"status":{"app":"claude-code","state":"done"}},"seq":5324,"terminal":"raspberry/t9","type":"status"}}"#;
+        let ev = Event::parse(status);
+        assert_eq!(ev.kind, "status");
+        assert_eq!(ev.terminal.as_deref(), Some("raspberry/t9"));
+        assert_eq!(ev.data["status"]["state"], "done");
+        let beat = Event::parse(r#"{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":5303}}"#);
+        assert_eq!(beat.kind, "heartbeat");
+        assert_eq!(beat.terminal, None);
+        let answer = Event::parse(r#"{"id":1,"jsonrpc":"2.0","result":{"seq":1,"terminals":[]}}"#);
+        assert_eq!(answer.kind, "snapshot");
+        assert_eq!(Event::parse("not json").kind, "unknown");
     }
 }

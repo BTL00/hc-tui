@@ -2,7 +2,10 @@
 //! (predictions on top of the focused one), status line, overlays.
 //! Colours come from the theme picked in settings (`theme.rs`).
 
-use crate::app::{App, CURSOR_STEADY, Confirm, CopyItem, Mode, Pane, Prompt, Row};
+use crate::app::{
+    ATTACH_NOTE_AFTER, App, CURSOR_STEADY, Confirm, CopyItem, Mode, Pane, Prompt, Row,
+};
+use crate::feed::Health;
 use crate::keys::HELP;
 use crate::theme::{THEMES, Theme};
 use ratatui::Frame;
@@ -162,8 +165,17 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
                     _ => th().red,
                 };
                 let up = matches!(state.as_str(), "connected" | "local");
+                let health = app.health(name);
                 let note = if state == "local" {
                     Span::styled("this pc", Style::new().fg(th().dim))
+                } else if let Some(word) = health.note() {
+                    // Connected, but its answers are slow or did not come:
+                    // what is shown for it may be behind.
+                    let color = match health {
+                        Health::Stale(_) => th().orange,
+                        _ => th().yellow,
+                    };
+                    Span::styled(word, Style::new().fg(color))
                 } else {
                     Span::styled(state.clone(), Style::new().fg(color))
                 };
@@ -571,7 +583,11 @@ fn draw_pane(f: &mut Frame, app: &App, address: &str, pane: &Pane, area: Rect, f
             }
         }
     }
-    if let Some(why) = &pane.ended {
+    let attaching = pane
+        .attaching_for()
+        .filter(|t| *t >= ATTACH_NOTE_AFTER)
+        .map(|t| format!("attaching… {}s", t.as_secs()));
+    if let Some(why) = pane.ended.clone().or(attaching) {
         let name = app
             .term(address)
             .map(|t| t.display())

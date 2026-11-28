@@ -2,6 +2,7 @@
 //! layout document on each machine's core (`layout.rs`), so hc-tui, the Herdr
 //! desktop app and the iPhone app all show the same arrangement.
 
+use crate::feed::{self, Feed, Health};
 use crate::hc::{self, Conn, Incoming};
 use crate::keys::{self, Action, Dir, Key};
 use crate::layout;
@@ -21,6 +22,10 @@ const HISTORY: usize = 500;
 const ATTACH_QUIET_MS: u64 = 1500;
 /// Larger clipboard requests from a program are ignored.
 const CLIP_MAX: usize = 1 << 20;
+/// Typing into a pane that is still attaching is kept for it, up to this much.
+const QUEUED_MAX: usize = 64 << 10;
+/// A pane attaching for longer than this says so.
+pub const ATTACH_NOTE_AFTER: Duration = Duration::from_millis(400);
 
 /// Catches OSC 52 ("put this on the clipboard") from a pane's program, so it
 /// can be passed on to the clipboard of the machine you are looking at, as
@@ -87,6 +92,13 @@ impl vt100::Callbacks for Clip {
 
 pub fn nz(n: u16) -> std::num::NonZeroU16 {
     std::num::NonZeroU16::new(n.max(1)).unwrap_or(std::num::NonZeroU16::MIN)
+}
+
+/// A RESIZE frame's payload: cols, rows.
+fn resize_payload((cols, rows): (u16, u16)) -> Vec<u8> {
+    let mut b = cols.to_le_bytes().to_vec();
+    b.extend(rows.to_le_bytes());
+    b
 }
 
 /// `t7` on machine `vps` is `vps/t7`; on this machine just `t7`.
@@ -233,12 +245,17 @@ impl Selection {
 }
 
 pub struct Pane {
+    /// Its attach stream; 0 while the attach is still on its way.
     pub channel: u32,
     pub parser: vt100::Parser<Clip>,
     /// Clipboard requests before this moment are the history replayed on attach.
     pub live_from: Instant,
     pub size: (u16, u16),
     pub ended: Option<String>,
+    /// The attach call out now: its id, the size it asked for, when it went.
+    attaching: Option<(u64, (u16, u16), Instant)>,
+    /// What you typed while it was attaching, sent once it is.
+    queued: Vec<u8>,
     /// Output of a redraw still in progress (after `ESC[?2026h`), not shown yet.
     held: Vec<u8>,
     held_since: Option<Instant>,
@@ -267,10 +284,22 @@ impl Pane {
             live_from: Instant::now() + Duration::from_millis(ATTACH_QUIET_MS),
             size,
             ended: None,
+            attaching: None,
+            queued: Vec::new(),
             held: Vec::new(),
             held_since: None,
             tail: Vec::new(),
         }
+    }
+
+    /// Attached and not ended: frames can go on its channel.
+    pub fn ready(&self) -> bool {
+        self.ended.is_none() && self.channel != 0
+    }
+
+    /// How long its attach has been on its way.
+    pub fn attaching_for(&self) -> Option<Duration> {
+        self.attaching.map(|(_, _, at)| at.elapsed())
     }
 
     /// Program output to the screen. With `sync`, a redraw the program marked
@@ -425,7 +454,27 @@ pub struct App {
     image_pending: Option<(String, Option<Vec<u8>>)>,
     /// The start of a mouse report whose rest has not arrived yet.
     pending: Vec<u8>,
-    refresh_due: Option<Instant>,
+    /// The terminal list, asked for in the background.
+    list_feed: Feed,
+    /// Each machine's layout (None: this one), asked for in the background.
+    doc_feeds: HashMap<Option<String>, Feed>,
+    /// Each machine's layout as last read: its version and value.
+    docs: HashMap<Option<String>, (u64, Value)>,
+    /// What each call out now is for.
+    jobs: HashMap<u64, Job>,
+    /// Machines the last list left out because they did not answer in time,
+    /// and since when their terminals are not fresh.
+    cut: HashMap<String, Instant>,
+    /// When each machine's terminals last came in a list.
+    seen: HashMap<String, Instant>,
+    /// How long each machine took to answer last.
+    latency: HashMap<String, Duration>,
+    /// When events last changed a terminal's facts (newer than a list asked before).
+    patched: HashMap<String, Instant>,
+    /// `--attach`, waiting for the model to come in.
+    pending_goto: Option<String>,
+    /// Never attach panes (`--probe`: watch the model only, touch no terminal).
+    pub no_attach: bool,
     doc_errors: Vec<String>,
     /// Terminals that stopped (turn done, blocked, error) since you last looked.
     attention: HashSet<String>,
@@ -443,6 +492,15 @@ pub struct App {
 
 /// A cursor position is shown once it has held this long (cursor: steady).
 pub const CURSOR_STEADY: Duration = Duration::from_millis(60);
+
+/// What a call out to the core is for.
+#[derive(Clone, Debug)]
+enum Job {
+    List,
+    Machines,
+    Doc(Option<String>),
+    Attach(String),
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct CursorTrack {
@@ -495,7 +553,16 @@ impl App {
             copy_pending: None,
             image_pending: None,
             pending: Vec::new(),
-            refresh_due: None,
+            list_feed: Feed::default(),
+            doc_feeds: HashMap::new(),
+            docs: HashMap::new(),
+            jobs: HashMap::new(),
+            cut: HashMap::new(),
+            seen: HashMap::new(),
+            latency: HashMap::new(),
+            patched: HashMap::new(),
+            pending_goto: None,
+            no_attach: false,
             doc_errors: Vec::new(),
             attention: HashSet::new(),
             last_status: HashMap::new(),
@@ -584,10 +651,7 @@ impl App {
                 }
             }
         }
-        if self.refresh_due.is_some_and(|t| Instant::now() >= t) {
-            self.refresh_due = None;
-            self.refresh();
-        }
+        self.pump();
         if self
             .message
             .as_ref()
@@ -598,7 +662,7 @@ impl App {
     }
 
     /// How long the main loop may wait for input before something is due:
-    /// a held redraw to show, or a cursor that has now stayed put.
+    /// a held redraw to show, a cursor that has now stayed put, a call to send.
     pub fn next_wake(&self) -> Duration {
         let now = Instant::now();
         let mut due = now + Duration::from_millis(100);
@@ -611,43 +675,137 @@ impl App {
         if t.shown != t.want {
             due = due.min(t.since + CURSOR_STEADY);
         }
+        for f in std::iter::once(&self.list_feed).chain(self.doc_feeds.values()) {
+            if let Some(t) = f.wake() {
+                due = due.min(t);
+            }
+        }
         due.saturating_duration_since(now)
             .max(Duration::from_millis(1))
     }
 
-    fn schedule_refresh(&mut self) {
-        let soon = Instant::now() + Duration::from_millis(120);
-        if self.refresh_due.is_none_or(|t| t > soon) {
-            self.refresh_due = Some(soon);
+    // Nothing here waits for the core: the list and the layouts are asked for
+    // with `call_async`, their answers arrive as `Incoming::Reply`, and until
+    // then (or when a machine does not answer) the last ones stay shown.
+
+    /// Asks for everything: the list, the machines, each machine's layout.
+    pub fn start(&mut self) {
+        let now = Instant::now();
+        self.list_feed.want(now, Duration::ZERO);
+        let id = self.conn.call_async("machine.list", json!({}));
+        self.jobs.insert(id, Job::Machines);
+        self.want_doc(None, Duration::ZERO);
+        self.pump();
+    }
+
+    /// `start`, then waits until every answer is in (or `limit` passes), for
+    /// `--list` and `--snapshot`, which have no event loop of their own.
+    pub fn settle(&mut self, rx: &std::sync::mpsc::Receiver<Incoming>, limit: Duration) {
+        self.start();
+        let until = Instant::now() + limit;
+        while Instant::now() < until {
+            self.pump();
+            if self.list_feed.settled() && self.doc_feeds.values().all(Feed::settled) {
+                break;
+            }
+            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(20)) {
+                self.incoming(msg);
+            }
         }
     }
 
-    pub fn refresh(&mut self) {
-        if !self.refresh_model() {
+    fn want_list(&mut self) {
+        self.list_feed.want(Instant::now(), feed::DEBOUNCE);
+    }
+
+    fn want_doc(&mut self, on: Option<String>, delay: Duration) {
+        self.doc_feeds
+            .entry(on)
+            .or_default()
+            .want(Instant::now(), delay);
+    }
+
+    /// Every machine's layout (the ones known to be connected).
+    fn want_docs(&mut self) {
+        let ons: Vec<Option<String>> = self.doc_feeds.keys().cloned().collect();
+        for on in ons {
+            self.want_doc(on, feed::DEBOUNCE);
+        }
+    }
+
+    /// Sends the calls that are due.
+    fn pump(&mut self) {
+        let now = Instant::now();
+        if self.list_feed.ready(now) {
+            let id = self.conn.call_async("terminal.list", json!({}));
+            self.jobs.insert(id, Job::List);
+            self.list_feed.sent(id, now);
+        }
+        for (on, f) in self.doc_feeds.iter_mut() {
+            if f.ready(now) {
+                let id = self
+                    .conn
+                    .call_async("doc.get", json!({"name": layout::DOC, "on": on}));
+                self.jobs.insert(id, Job::Doc(on.clone()));
+                f.sent(id, now);
+            }
+        }
+    }
+
+    /// An answer to a `call_async`.
+    fn reply(&mut self, id: u64, result: Result<Value, String>) {
+        let Some(job) = self.jobs.remove(&id) else {
             return;
+        };
+        let now = Instant::now();
+        match job {
+            Job::List => {
+                let sent = self.list_feed.sent_at();
+                let error = result.as_ref().err().cloned();
+                if !self.list_feed.answered(id, now, error) {
+                    return;
+                }
+                match result {
+                    Ok(list) => self.apply_list(&list, sent.unwrap_or(now), now),
+                    Err(e) => self.say(format!("terminal.list: {e}")),
+                }
+            }
+            Job::Machines => {
+                // Only until the first list comes: it names the machines too.
+                if self.list_feed.fresh.is_none()
+                    && let Ok(r) = result
+                {
+                    self.set_machines(&r["machines"]);
+                }
+            }
+            Job::Doc(on) => {
+                let Some(f) = self.doc_feeds.get_mut(&on) else {
+                    return;
+                };
+                let took = f.waiting(now);
+                if !f.answered(id, now, result.as_ref().err().cloned()) {
+                    return;
+                }
+                if let (Some(m), Some(t)) = (&on, took) {
+                    self.latency.insert(m.clone(), t);
+                }
+                if let Ok(r) = result {
+                    let version = r["version"].as_u64().unwrap_or(0);
+                    // A read sent before our own write may answer after it.
+                    if self.docs.get(&on).is_none_or(|(v, _)| *v <= version) {
+                        self.docs.insert(on, (version, r["value"].clone()));
+                    }
+                }
+            }
+            Job::Attach(address) => return self.attached(id, &address, result),
         }
-        if self.current.as_ref().is_none_or(|c| self.tab(c).is_none()) {
-            self.current = self.spaces.iter().find_map(|s| {
-                s.tabs.first().map(|t| TabRef {
-                    on: s.on.clone(),
-                    space: s.id.clone(),
-                    tab: t.id.clone(),
-                })
-            });
-        }
-        self.relayout();
+        self.model_changed();
     }
 
-    /// Terminals, machines and layouts from the core; no attaching.
-    pub fn refresh_model(&mut self) -> bool {
-        let Some(list) = self.report(self.conn.call("terminal.list", json!({}))) else {
-            return false;
-        };
-        self.terms = list["terminals"]
-            .as_array()
-            .map(|a| a.iter().map(Term::from_json).collect())
-            .unwrap_or_default();
-        self.machines = list["machines"]
+    /// Machines from a list or `machine.list`; connected ones get their layout read.
+    fn set_machines(&mut self, machines: &Value) {
+        let was: Vec<String> = self.connected().map(str::to_string).collect();
+        self.machines = machines
             .as_array()
             .map(|a| {
                 a.iter()
@@ -660,59 +818,128 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        let connected: Vec<String> = self.connected().map(str::to_string).collect();
+        let shown: Vec<String> = self.shown_machines().map(str::to_string).collect();
+        // Only connected machines are asked. One reconnecting keeps showing
+        // what it had (a jittery link flaps between the two, and its tabs
+        // should not come and go); others show no layout.
+        self.doc_feeds
+            .retain(|on, _| on.as_ref().is_none_or(|m| connected.contains(m)));
+        self.docs
+            .retain(|on, _| on.as_ref().is_none_or(|m| shown.contains(m)));
+        self.cut.retain(|m, _| connected.contains(m));
+        for m in connected {
+            if !self.doc_feeds.contains_key(&Some(m.clone())) {
+                self.want_doc(Some(m.clone()), Duration::ZERO);
+            }
+            if !was.contains(&m) {
+                // Back: panes whose streams ended while it was away attach again.
+                let prefix = format!("{m}/");
+                self.panes
+                    .retain(|a, p| !(a.starts_with(&prefix) && p.ended.is_some()));
+            }
+        }
+    }
 
+    fn connected(&self) -> impl Iterator<Item = &str> {
+        self.machines
+            .iter()
+            .filter(|(_, s)| s == "connected")
+            .map(|(n, _)| n.as_str())
+    }
+
+    /// Machines whose last known layout and terminals are shown: connected
+    /// ones, and ones reconnecting (`connecting`).
+    fn shown_machines(&self) -> impl Iterator<Item = &str> {
+        self.machines
+            .iter()
+            .filter(|(_, s)| s == "connected" || s == "connecting")
+            .map(|(n, _)| n.as_str())
+    }
+
+    fn apply_list(&mut self, list: &Value, sent: Instant, now: Instant) {
+        let fresh: Vec<Term> = list["terminals"]
+            .as_array()
+            .map(|a| a.iter().map(Term::from_json).collect())
+            .unwrap_or_default();
+        self.set_machines(&list["machines"]);
+        let connected: Vec<String> = self.connected().map(str::to_string).collect();
+        let connecting: Vec<String> = self
+            .shown_machines()
+            .filter(|m| !connected.iter().any(|c| c == m))
+            .map(str::to_string)
+            .collect();
+        let took = now.duration_since(sent);
+        let (mut terms, cut) = feed::merge_list(&self.terms, fresh, &connected, &connecting, took);
+        feed::keep_patched(&mut terms, &self.terms, &self.patched, sent);
+        self.patched.retain(|_, at| *at > sent);
+        for m in &connected {
+            if cut.contains(m) {
+                let since = self.seen.get(m).copied().unwrap_or(sent);
+                self.cut.entry(m.clone()).or_insert(since);
+                self.latency.insert(m.clone(), took);
+            } else {
+                self.cut.remove(m);
+                self.seen.insert(m.clone(), now);
+                if took < feed::SLOW {
+                    // Its answer was in this quick list.
+                    self.latency.insert(m.clone(), took);
+                }
+            }
+        }
+        self.terms = terms;
+    }
+
+    /// Spaces from each machine's layout, in sidebar order.
+    fn rebuild_spaces(&mut self) {
         let mut machines: Vec<Option<String>> = vec![None];
-        machines.extend(
-            self.machines
-                .iter()
-                .filter(|(_, s)| s == "connected")
-                .map(|(n, _)| Some(n.clone())),
-        );
+        machines.extend(self.shown_machines().map(|m| Some(m.to_string())));
         let mut spaces = Vec::new();
-        let mut placed_ok: Vec<Option<String>> = Vec::new();
         self.doc_errors.clear();
         for on in machines {
-            match self
-                .conn
-                .call("doc.get", json!({"name": layout::DOC, "on": on}))
-            {
-                Ok(r) => {
-                    placed_ok.push(on.clone());
-                    for s in r["value"]["spaces"].as_array().into_iter().flatten() {
-                        spaces.push(Space {
-                            on: on.clone(),
-                            id: s["id"].as_str().unwrap_or("").to_string(),
-                            name: s["name"].as_str().unwrap_or("").to_string(),
-                            folder: s["folder"].as_str().unwrap_or("").to_string(),
-                            tabs: s["tabs"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .map(|t| {
-                                    let mut ids = Vec::new();
-                                    layout::terminals(&t["root"], &mut ids);
-                                    Tab {
-                                        id: t["id"].as_str().unwrap_or("").to_string(),
-                                        name: t["name"].as_str().unwrap_or("").to_string(),
-                                        root: t["root"].clone(),
-                                        terminals: ids.iter().map(|i| qualify(&on, i)).collect(),
-                                    }
-                                })
-                                .collect(),
-                        });
-                    }
+            let Some((_, value)) = self.docs.get(&on) else {
+                // Not read yet, or it failed with nothing read before.
+                if let Some(e) = self.doc_feeds.get(&on).and_then(|f| f.error.clone()) {
+                    self.doc_errors
+                        .push(format!("{}: doc.get: {e}", self.machine_name(&on)));
                 }
-                Err(e) => self
-                    .doc_errors
-                    .push(format!("{}: {e:#}", self.machine_name(&on))),
+                continue;
+            };
+            for s in value["spaces"].as_array().into_iter().flatten() {
+                spaces.push(Space {
+                    on: on.clone(),
+                    id: s["id"].as_str().unwrap_or("").to_string(),
+                    name: s["name"].as_str().unwrap_or("").to_string(),
+                    folder: s["folder"].as_str().unwrap_or("").to_string(),
+                    tabs: s["tabs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|t| {
+                            let mut ids = Vec::new();
+                            layout::terminals(&t["root"], &mut ids);
+                            Tab {
+                                id: t["id"].as_str().unwrap_or("").to_string(),
+                                name: t["name"].as_str().unwrap_or("").to_string(),
+                                root: t["root"].clone(),
+                                terminals: ids.iter().map(|i| qualify(&on, i)).collect(),
+                            }
+                        })
+                        .collect(),
+                });
             }
         }
         self.spaces = spaces;
+    }
+
+    /// After new terminals or layouts: the sidebar, the current tab, its panes.
+    fn model_changed(&mut self) {
+        self.rebuild_spaces();
         self.loose = (0..self.terms.len())
             .filter(|&i| {
                 let t = &self.terms[i];
                 t.live
-                    && placed_ok.contains(&t.on)
+                    && self.docs.contains_key(&t.on)
                     && !self
                         .spaces
                         .iter()
@@ -721,7 +948,147 @@ impl App {
             .collect();
         self.track_attention();
         self.rebuild_rows();
-        true
+        if self.current.as_ref().is_none_or(|c| self.tab(c).is_none()) {
+            self.current = self.spaces.iter().find_map(|s| {
+                s.tabs.first().map(|t| TabRef {
+                    on: s.on.clone(),
+                    space: s.id.clone(),
+                    tab: t.id.clone(),
+                })
+            });
+        }
+        self.relayout();
+        self.try_goto();
+    }
+
+    /// `--attach <t>`: goes there once the model has come in.
+    pub fn goto_when_known(&mut self, which: String) {
+        self.pending_goto = Some(which);
+        self.try_goto();
+    }
+
+    /// `--attach` once its terminal and its machine's layout are known.
+    fn try_goto(&mut self) {
+        let Some(which) = self.pending_goto.clone() else {
+            return;
+        };
+        let found = self
+            .terms
+            .iter()
+            .find(|t| t.address == which || t.name.as_deref() == Some(which.as_str()))
+            .map(|t| (t.address.clone(), t.on.clone()));
+        match found {
+            Some((address, on)) if self.docs.contains_key(&on) => {
+                self.pending_goto = None;
+                self.reveal(&address);
+            }
+            Some(_) => {}
+            None if self.list_feed.fresh.is_some()
+                && self.doc_feeds.values().all(Feed::settled) =>
+            {
+                self.pending_goto = None;
+                self.say(format!("no terminal {which}"));
+            }
+            None => {}
+        }
+    }
+
+    /// Facts an event carries, applied at once (the list that follows can be
+    /// seconds away when a machine is slow).
+    fn patch(&mut self, ev: &hc::Event) {
+        let Some(address) = &ev.terminal else { return };
+        let Some(t) = self.terms.iter_mut().find(|t| &t.address == address) else {
+            return;
+        };
+        match ev.kind.as_str() {
+            "status" if ev.data.get("status").is_some() => {
+                let s = &ev.data["status"];
+                t.status = s["state"].as_str().unwrap_or("").to_string();
+                t.app = s["app"].as_str().unwrap_or("").to_string();
+            }
+            "title" => match ev.data["title"].as_str() {
+                Some(title) => t.title = title.to_string(),
+                None => return,
+            },
+            _ => return,
+        }
+        self.patched.insert(address.clone(), Instant::now());
+        self.track_attention();
+    }
+
+    /// What an event means for the model.
+    fn event(&mut self, ev: hc::Event) {
+        let machine = ev
+            .terminal
+            .as_deref()
+            .and_then(|a| a.split_once('/'))
+            .map(|(m, _)| m.to_string());
+        match ev.kind.as_str() {
+            // Facts of one terminal: the list has them.
+            "status" | "title" | "turn" | "labels" | "keep" => {
+                self.patch(&ev);
+                self.want_list();
+            }
+            // hc-tui shows no sizes.
+            "size" => {}
+            // Terminals coming and going: other apps may have placed them.
+            "created" | "removed" | "finished" | "lost" | "restarted" => {
+                self.want_list();
+                if self.doc_feeds.contains_key(&machine) {
+                    self.want_doc(machine, feed::DEBOUNCE);
+                }
+            }
+            "doc" => self.want_docs(),
+            // heartbeat (every 15 s; also catches machines connecting or
+            // dropping, and layouts changed elsewhere), missed, the snapshot,
+            // and anything newer than this build.
+            _ => {
+                self.want_list();
+                self.want_docs();
+            }
+        }
+    }
+
+    /// How `name`'s answers are coming (this machine: always fine).
+    pub fn health(&self, name: &str) -> Health {
+        let connected = self
+            .machines
+            .iter()
+            .any(|(m, s)| m == name && s == "connected");
+        if name == self.local || !connected {
+            return Health::Ok;
+        }
+        let now = Instant::now();
+        let on = Some(name.to_string());
+        let mut stale_since = self.cut.get(name).copied();
+        if let Some(f) = self.doc_feeds.get(&on)
+            && self.docs.contains_key(&on)
+            && (f.error.is_some() || f.waiting(now).is_some_and(|w| w >= feed::STALE_WAIT))
+        {
+            let t = f.fresh.unwrap_or(now);
+            stale_since = Some(stale_since.map_or(t, |s| s.min(t)));
+        }
+        if let Some(t) = stale_since {
+            return Health::Stale(now.duration_since(t));
+        }
+        // A call out longer than the last answer took says more than that answer.
+        let out = self
+            .doc_feeds
+            .get(&on)
+            .and_then(|f| f.waiting(now))
+            .into_iter()
+            .chain(
+                self.panes
+                    .iter()
+                    .filter(|(a, _)| a.split_once('/').is_some_and(|(m, _)| m == name))
+                    .filter_map(|(_, p)| p.attaching_for()),
+            )
+            .max();
+        let last = self.latency.get(name).copied();
+        match last.into_iter().chain(out).max() {
+            Some(t) if t >= feed::SLOW => Health::Slow(t),
+            _ => Health::Ok,
+        }
     }
 
     fn rebuild_rows(&mut self) {
@@ -834,8 +1201,9 @@ impl App {
             .cloned()
             .collect();
         for a in gone {
+            // One still attaching is closed when its answer comes (`attached`).
             if let Some(p) = self.panes.remove(&a)
-                && p.ended.is_none()
+                && p.ready()
             {
                 self.conn.send(p.channel, hc::CLOSE, &[]);
             }
@@ -847,13 +1215,12 @@ impl App {
                     if p.size != size {
                         p.size = size;
                         p.parser.set_size(nz(size.1), nz(size.0));
-                        if p.ended.is_none() {
-                            let mut b = size.0.to_le_bytes().to_vec();
-                            b.extend(size.1.to_le_bytes());
-                            self.conn.send(p.channel, hc::RESIZE, &b);
+                        if p.ready() {
+                            self.conn.send(p.channel, hc::RESIZE, &resize_payload(size));
                         }
                     }
                 }
+                None if self.no_attach => {}
                 None => self.attach(&address, size),
             }
         }
@@ -874,7 +1241,8 @@ impl App {
     /// terminal at different sizes would keep taking it from each other, and its
     /// program would redraw each time.
     fn claim_focus(&mut self, address: &str, typing: bool) {
-        let Some(p) = self.panes.get(address).filter(|p| p.ended.is_none()) else {
+        // Still attaching: said when the attach is answered.
+        let Some(p) = self.panes.get(address).filter(|p| p.ready()) else {
             return;
         };
         let now = Instant::now();
@@ -890,17 +1258,62 @@ impl App {
         }
     }
 
+    /// Starts attaching a pane; its stream starts in `attached`, so a slow
+    /// machine's pane never holds up the others (or your typing).
     fn attach(&mut self, address: &str, (cols, rows): (u16, u16)) {
         let mut pane = Pane::new(
             vt100::Parser::new_with_callbacks(nz(rows), nz(cols), SCROLLBACK, Clip::default()),
             (cols, rows),
         );
         let params = json!({"terminal": address, "cols": cols, "rows": rows, "history": HISTORY});
-        match self.conn.call("terminal.attach", params) {
-            Ok(r) => pane.channel = r["channel"].as_u64().unwrap_or(0) as u32,
-            Err(e) => pane.ended = Some(format!("{e:#}")),
-        }
+        let id = self.conn.call_async("terminal.attach", params);
+        self.jobs.insert(id, Job::Attach(address.to_string()));
+        pane.attaching = Some((id, (cols, rows), Instant::now()));
         self.panes.insert(address.to_string(), pane);
+    }
+
+    /// The answer to `attach`. It arrives before any bytes on its channel.
+    fn attached(&mut self, id: u64, address: &str, result: Result<Value, String>) {
+        let channel = result
+            .as_ref()
+            .ok()
+            .and_then(|r| r["channel"].as_u64())
+            .map(|c| c as u32)
+            .filter(|&c| c != 0);
+        let Some(p) = self
+            .panes
+            .get_mut(address)
+            .filter(|p| p.attaching.is_some_and(|(want, _, _)| want == id))
+        else {
+            // The pane went away (another tab) while it was attaching.
+            if let Some(c) = channel {
+                self.conn.send(c, hc::CLOSE, &[]);
+            }
+            return;
+        };
+        let (_, asked, at) = p.attaching.take().expect("checked above");
+        if let Some((m, _)) = address.split_once('/') {
+            self.latency.insert(m.to_string(), at.elapsed());
+        }
+        match (result, channel) {
+            (Ok(_), Some(c)) => {
+                p.channel = c;
+                // The history replay starts now, however long the attach took.
+                p.live_from = Instant::now() + Duration::from_millis(ATTACH_QUIET_MS);
+                if p.size != asked {
+                    self.conn.send(c, hc::RESIZE, &resize_payload(p.size));
+                }
+                let typed = std::mem::take(&mut p.queued);
+                if !typed.is_empty() {
+                    self.conn.send(c, hc::DATA, &typed);
+                }
+                if self.focused().as_deref() == Some(address) {
+                    self.claim_focus(address, false);
+                }
+            }
+            (Err(e), _) => p.ended = Some(format!("terminal.attach: {e}")),
+            (Ok(_), None) => p.ended = Some("terminal.attach: no channel".into()),
+        }
     }
 
     pub fn incoming(&mut self, msg: Incoming) {
@@ -942,18 +1355,32 @@ impl App {
                             .unwrap_or_else(|| "ended".into()),
                     );
                 }
-                self.schedule_refresh();
+                self.want_list();
             }
-            Incoming::Changed => self.schedule_refresh(),
+            Incoming::Reply { id, result } => self.reply(id, result),
+            Incoming::Changed => self.want_list(),
+            Incoming::Event(ev) => self.event(ev),
             Incoming::Lost(why) => self.say(format!("{why}; restart hc-tui once the core is back")),
         }
     }
 
     pub fn shutdown(&mut self) {
         for (_, p) in self.panes.drain() {
-            if p.ended.is_none() {
+            if p.ready() {
                 self.conn.send(p.channel, hc::CLOSE, &[]);
             }
+        }
+    }
+
+    /// Bytes for a pane's program; kept until it is attached when it is not yet.
+    fn send_to_pane(&mut self, address: &str, bytes: &[u8]) {
+        let Some(p) = self.panes.get_mut(address).filter(|p| p.ended.is_none()) else {
+            return;
+        };
+        if p.channel != 0 {
+            self.conn.send(p.channel, hc::DATA, bytes);
+        } else if p.queued.len() + bytes.len() <= QUEUED_MAX {
+            p.queued.extend_from_slice(bytes);
         }
     }
 
@@ -1050,9 +1477,12 @@ impl App {
             self.selection = None;
             // Typing brings a scrolled-back pane to the bottom again.
             p.parser.screen_mut().set_scrollback(0);
-            self.predict.typed(bytes, p.parser.screen());
+            if p.channel != 0 {
+                // Nothing to predict on before its screen has come.
+                self.predict.typed(bytes, p.parser.screen());
+            }
             self.last_typed = Some(Instant::now());
-            self.conn.send(p.channel, hc::DATA, bytes);
+            self.send_to_pane(&f, bytes);
         }
     }
 
@@ -1084,11 +1514,7 @@ impl App {
 
     /// Sends bytes to a pane's program as they are (no echo prediction).
     fn send_raw(&mut self, address: &str, bytes: &[u8]) {
-        if let Some(p) = self.panes.get(address)
-            && p.ended.is_none()
-        {
-            self.conn.send(p.channel, hc::DATA, bytes);
-        }
+        self.send_to_pane(address, bytes);
     }
 
     /// Pastes the clipboard image into the focused pane now (`--snapshot paste=`).
@@ -1614,7 +2040,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         let Some(p) = self.panes.get_mut(address) else {
             return;
         };
-        if p.ended.is_some() {
+        if !p.ready() {
             return;
         }
         let screen = p.parser.screen();
@@ -2017,29 +2443,46 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
 
     /// Reads the machine's layout fresh, applies `f`, writes it back (retrying
     /// on a version conflict, as the Herdr app does), then refreshes.
+    /// Changes `on`'s layout. Starts from the copy last read (one round trip
+    /// less to a slow machine); the core's version check catches a copy that
+    /// is out of date, and then it is read again.
     fn edit_doc(&mut self, on: &Option<String>, mut f: impl FnMut(&mut Value) -> bool) -> bool {
+        let mut cached = self.docs.get(on).cloned();
         for _ in 0..3 {
-            let read = self
-                .conn
-                .call("doc.get", json!({"name": layout::DOC, "on": on}));
-            let Some(r) = self.report(read) else {
-                return false;
+            let from_cache = cached.is_some();
+            let (version, value) = match cached.take() {
+                Some(c) => c,
+                None => {
+                    let read = self
+                        .conn
+                        .call("doc.get", json!({"name": layout::DOC, "on": on}));
+                    let Some(r) = self.report(read) else {
+                        return false;
+                    };
+                    (r["version"].as_u64().unwrap_or(0), r["value"].clone())
+                }
             };
-            let version = r["version"].as_u64().unwrap_or(0);
-            let mut value = if r["value"].is_null() {
+            let mut value = if value.is_null() {
                 layout::empty_doc()
             } else {
-                r["value"].clone()
+                value
             };
             if !f(&mut value) {
+                if from_cache {
+                    // Maybe only our copy lacks what it looks for.
+                    continue;
+                }
                 return false;
             }
             match self.conn.call(
                 "doc.set",
                 json!({"name": layout::DOC, "on": on, "value": value, "version": version}),
             ) {
-                Ok(_) => {
-                    self.refresh();
+                Ok(r) => {
+                    let version = r["version"].as_u64().unwrap_or(version + 1);
+                    self.docs.insert(on.clone(), (version, value));
+                    self.want_list();
+                    self.model_changed();
                     return true;
                 }
                 Err(e) if format!("{e:#}").contains("conflict") => continue,
@@ -2069,10 +2512,22 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         }
         let r = self.conn.call("terminal.run", params);
         let result = self.report(r)?;
-        let address = result["address"]
-            .as_str()
-            .or_else(|| result["terminal"]["address"].as_str())?;
-        Some(unqualify(on, address).to_string())
+        let facts = if result["address"].is_string() {
+            &result
+        } else {
+            &result["terminal"]
+        };
+        let id = unqualify(on, facts["address"].as_str()?).to_string();
+        // Known at once, not only when the next list comes (seconds away when
+        // a machine is slow).
+        let mut term = Term::from_json(facts);
+        term.address = qualify(on, &id);
+        term.on = on.clone();
+        if self.term(&term.address).is_none() {
+            self.terms.push(term);
+        }
+        self.want_list();
+        Some(id)
     }
 
     fn focused_cwd(&self) -> Option<String> {
