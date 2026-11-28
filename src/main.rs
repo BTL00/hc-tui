@@ -314,6 +314,7 @@ fn list() -> Result<()> {
             }
             app::Row::Pane(..) | app::Row::Gap | app::Row::Rule => {}
             app::Row::LooseHeader => println!("  (unplaced)"),
+            app::Row::EphemeralHeader => println!("  (ephemeral)"),
             app::Row::Loose(i) => {
                 let x = &app.terms[*i];
                 println!("    {} {} [{}]", x.address, x.display(), x.status);

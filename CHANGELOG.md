@@ -17,6 +17,11 @@
   list comes.
 - Splitting or adding a tab changes the layout from the copy already read (one round trip less to that
   machine; a copy that is out of date is read again).
+- **Ephemeral sessions.** Terminals labelled `ephemeral=1` are listed under their machine in an
+  "ephemeral" group instead of "unplaced". Opening one shows it on its own without adding a tab (before, it
+  was put into a tab, possibly in another machine's workspace, and the tab stayed after it ended). A tab
+  still holding an ephemeral session that ended is tidied away. The `hc` skill tells agents to start
+  helpers this way and end them when done.
 
 ## 1.0.3
 

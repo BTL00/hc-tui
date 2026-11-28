@@ -226,6 +226,7 @@ mod tests {
             status: status.into(),
             app: String::new(),
             live: true,
+            ephemeral: false,
         }
     }
 

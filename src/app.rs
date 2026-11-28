@@ -119,6 +119,13 @@ fn unqualify<'a>(on: &Option<String>, address: &'a str) -> &'a str {
     }
 }
 
+/// The label that marks an ephemeral session (`hc run --label ephemeral=1`).
+pub const EPHEMERAL_LABEL: &str = "ephemeral";
+
+fn is_ephemeral(labels: &Value) -> bool {
+    matches!(labels[EPHEMERAL_LABEL].as_str(), Some("1" | "true" | "yes"))
+}
+
 #[derive(Clone, Debug)]
 pub struct Term {
     pub address: String,
@@ -129,6 +136,9 @@ pub struct Term {
     pub status: String,
     pub app: String,
     pub live: bool,
+    /// Started as an ephemeral session (label `ephemeral=1`): a helper meant
+    /// to end. Shown in its machine's ephemeral group, never put in a tab.
+    pub ephemeral: bool,
 }
 
 impl Term {
@@ -143,6 +153,7 @@ impl Term {
             status: v["status"]["state"].as_str().unwrap_or("").to_string(),
             app: v["status"]["app"].as_str().unwrap_or("").to_string(),
             live: v["state"].as_str() != Some("finished"),
+            ephemeral: is_ephemeral(&v["labels"]),
             address,
         }
     }
@@ -210,7 +221,11 @@ pub enum Row {
     /// (space, tab, index into the tab's terminals); only for tabs with splits.
     Pane(usize, usize, usize),
     LooseHeader,
+    /// An unplaced live terminal (index into `terms`), in the unplaced group
+    /// or, when ephemeral, in its machine's ephemeral group.
     Loose(usize),
+    /// Over a machine's ephemeral sessions.
+    EphemeralHeader,
     /// An empty line between groups.
     Gap,
     /// A thin line over a machine.
@@ -475,6 +490,16 @@ pub struct App {
     pending_goto: Option<String>,
     /// Never attach panes (`--probe`: watch the model only, touch no terminal).
     pub no_attach: bool,
+    /// Unplaced live ephemeral sessions (indexes into `terms`).
+    pub ephemeral: Vec<usize>,
+    /// The ephemeral session shown instead of the current tab, outside any tab.
+    pub peek: Option<String>,
+    /// Terminals seen as ephemeral; a tab still holding one after it ended is
+    /// tidied up (`clean_ended_ephemeral`).
+    ephemeral_known: HashSet<String>,
+    /// Machines whose layout is being tidied now, or failed to be (and when).
+    cleaning: HashSet<Option<String>>,
+    clean_failed: HashMap<Option<String>, Instant>,
     doc_errors: Vec<String>,
     /// Terminals that stopped (turn done, blocked, error) since you last looked.
     attention: HashSet<String>,
@@ -500,6 +525,8 @@ enum Job {
     Machines,
     Doc(Option<String>),
     Attach(String),
+    /// A layout written in the background: the machine and the value written.
+    DocSet(Option<String>, Value),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -563,6 +590,11 @@ impl App {
             patched: HashMap::new(),
             pending_goto: None,
             no_attach: false,
+            ephemeral: Vec::new(),
+            peek: None,
+            ephemeral_known: HashSet::new(),
+            cleaning: HashSet::new(),
+            clean_failed: HashMap::new(),
             doc_errors: Vec::new(),
             attention: HashSet::new(),
             last_status: HashMap::new(),
@@ -589,7 +621,11 @@ impl App {
             .spaces
             .iter()
             .flat_map(|s| s.tabs.iter().flat_map(|t| t.terminals.iter()));
-        let loose = self.loose.iter().map(|&i| &self.terms[i].address);
+        let loose = self
+            .ephemeral
+            .iter()
+            .chain(self.loose.iter())
+            .map(|&i| &self.terms[i].address);
         for a in placed.chain(loose) {
             if self.waiting(a) && !out.contains(a) {
                 out.push(a.clone());
@@ -798,8 +834,93 @@ impl App {
                 }
             }
             Job::Attach(address) => return self.attached(id, &address, result),
+            Job::DocSet(on, value) => {
+                self.cleaning.remove(&on);
+                match result {
+                    Ok(r) => {
+                        let version = r["version"].as_u64().unwrap_or(0);
+                        if self.docs.get(&on).is_none_or(|(v, _)| *v < version) {
+                            self.docs.insert(on, (version, value));
+                        }
+                    }
+                    Err(_) => {
+                        // Changed meanwhile (or failing): read it again, try later.
+                        self.clean_failed.insert(on.clone(), now);
+                        self.want_doc(on, Duration::ZERO);
+                    }
+                }
+            }
         }
         self.model_changed();
+    }
+
+    /// Tabs still holding an ephemeral session that has ended lose it (and are
+    /// closed when nothing else is left in them), as the person would do by
+    /// hand. Only where the list is complete: a machine that did not answer
+    /// keeps its terminals as they were. Written in the background.
+    fn clean_ended_ephemeral(&mut self) {
+        if self.list_feed.fresh.is_none() || self.ephemeral_known.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut ended: HashMap<Option<String>, Vec<(String, String, String)>> = HashMap::new();
+        for s in &self.spaces {
+            let answered = s.on.as_ref().is_none_or(|m| {
+                !self.cut.contains_key(m)
+                    && self
+                        .machines
+                        .iter()
+                        .any(|(n, st)| n == m && st == "connected")
+            });
+            if !answered {
+                continue;
+            }
+            for t in &s.tabs {
+                for a in &t.terminals {
+                    if self.ephemeral_known.contains(a) && self.term(a).is_none_or(|x| !x.live) {
+                        let id = unqualify(&s.on, a).to_string();
+                        ended.entry(s.on.clone()).or_default().push((
+                            s.id.clone(),
+                            t.id.clone(),
+                            id,
+                        ));
+                    }
+                }
+            }
+        }
+        for (on, items) in ended {
+            let recently_failed = self
+                .clean_failed
+                .get(&on)
+                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(30));
+            if self.cleaning.contains(&on) || recently_failed {
+                continue;
+            }
+            let Some((version, mut value)) = self.docs.get(&on).cloned() else {
+                continue;
+            };
+            let mut changed = false;
+            for (space, tab, id) in &items {
+                changed |= unplace_in(&mut value, space, tab, id);
+            }
+            if changed {
+                let id = self.conn.call_async(
+                    "doc.set",
+                    json!({"name": layout::DOC, "on": on, "value": value, "version": version}),
+                );
+                self.jobs.insert(id, Job::DocSet(on.clone(), value));
+                self.cleaning.insert(on);
+            }
+        }
+        // Forget the ones that are gone and placed nowhere.
+        let placed: HashSet<&String> = self
+            .spaces
+            .iter()
+            .flat_map(|s| s.tabs.iter().flat_map(|t| t.terminals.iter()))
+            .collect();
+        let terms = &self.terms;
+        self.ephemeral_known
+            .retain(|a| placed.contains(a) || terms.iter().any(|t| &t.address == a));
     }
 
     /// Machines from a list or `machine.list`; connected ones get their layout read.
@@ -935,7 +1056,7 @@ impl App {
     /// After new terminals or layouts: the sidebar, the current tab, its panes.
     fn model_changed(&mut self) {
         self.rebuild_spaces();
-        self.loose = (0..self.terms.len())
+        let unplaced: Vec<usize> = (0..self.terms.len())
             .filter(|&i| {
                 let t = &self.terms[i];
                 t.live
@@ -946,6 +1067,17 @@ impl App {
                         .any(|s| s.tabs.iter().any(|tab| tab.terminals.contains(&t.address)))
             })
             .collect();
+        (self.ephemeral, self.loose) = unplaced.into_iter().partition(|&i| self.terms[i].ephemeral);
+        for t in self.terms.iter().filter(|t| t.ephemeral) {
+            self.ephemeral_known.insert(t.address.clone());
+        }
+        if let Some(p) = &self.peek
+            && self.term(p).is_none_or(|t| !t.live)
+        {
+            self.say(format!("ephemeral session {p} ended"));
+            self.peek = None;
+        }
+        self.clean_ended_ephemeral();
         self.track_attention();
         self.rebuild_rows();
         if self.current.as_ref().is_none_or(|c| self.tab(c).is_none()) {
@@ -1122,6 +1254,18 @@ impl App {
                     }
                 }
             }
+            // Its ephemeral sessions: under the machine they run on, in no tab.
+            let eph: Vec<usize> = self
+                .ephemeral
+                .iter()
+                .copied()
+                .filter(|&i| self.terms[i].on == on)
+                .collect();
+            if !eph.is_empty() {
+                rows.push(Row::Gap);
+                rows.push(Row::EphemeralHeader);
+                rows.extend(eph.into_iter().map(Row::Loose));
+            }
         }
         if !self.loose.is_empty() {
             rows.push(Row::Gap);
@@ -1149,13 +1293,18 @@ impl App {
     }
 
     pub fn focused(&self) -> Option<String> {
+        if let Some(p) = &self.peek {
+            return self.placed.iter().any(|(a, _)| a == p).then(|| p.clone());
+        }
         let c = self.current.as_ref()?;
         let f = self.focus.get(&Self::tab_key(c))?;
         self.placed.iter().any(|(a, _)| a == f).then(|| f.clone())
     }
 
     fn set_focus(&mut self, address: &str) {
-        if let Some(c) = &self.current {
+        if self.peek.is_some() {
+            // Shown alone: nothing else to focus.
+        } else if let Some(c) = &self.current {
             self.focus.insert(Self::tab_key(c), address.to_string());
         }
         self.attention.remove(address);
@@ -1173,7 +1322,10 @@ impl App {
 
     /// Lays out the current tab, attaching what it shows and letting go of the rest.
     pub fn relayout(&mut self) {
+        let peek = self.peek.clone();
         let (placed, dividers) = match self.current_tab() {
+            // An ephemeral session on its own, over the whole tab area.
+            _ if peek.is_some() => (vec![(peek.unwrap_or_default(), self.tab_area)], Vec::new()),
             Some((space, tab)) => {
                 let zoomed_local = self
                     .zoomed
@@ -2357,7 +2509,8 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 
     fn activate(&mut self, r: TabRef) {
-        if self.current.as_ref() != Some(&r) {
+        if self.current.as_ref() != Some(&r) || self.peek.is_some() {
+            self.peek = None;
             self.zoomed = None;
             self.current = Some(r);
             self.predict.clear();
@@ -2366,6 +2519,12 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 
     fn current_row(&self) -> Option<usize> {
+        if let Some(p) = &self.peek {
+            return self
+                .rows
+                .iter()
+                .position(|r| matches!(r, Row::Loose(i) if &self.terms[*i].address == p));
+        }
         let c = self.current.as_ref()?;
         let focused = self.focused();
         let in_current = |si: usize, ti: usize| {
@@ -2387,6 +2546,11 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 
     fn step_tab(&mut self, delta: isize) {
+        if self.peek.take().is_some() {
+            // Back to the tab you were in.
+            self.relayout();
+            return;
+        }
         let Some(c) = self.current.clone() else {
             return;
         };
@@ -2536,6 +2700,10 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 
     fn new_tab(&mut self) {
+        if self.peek.take().is_some() {
+            // The new tab goes beside the tab you were in, not the ephemeral session.
+            self.relayout();
+        }
         let Some(c) = self.current.clone() else {
             // No layout yet: a first workspace.
             self.new_workspace("main".into(), None);
@@ -2619,6 +2787,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 
     fn split(&mut self, axis: &str) {
+        if self.peek.is_some() {
+            return self.say("an ephemeral session is in no tab, so it has no splits");
+        }
         let (Some(c), Some(f)) = (self.current.clone(), self.focused()) else {
             self.new_tab();
             return;
@@ -2683,34 +2854,25 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     /// Removes a terminal's block from its tab; drops the tab (and the space)
     /// when nothing is left.
     fn unplace(&mut self, on: &Option<String>, space: &str, tab: &str, local_id: &str) {
-        self.edit_doc(on, |doc| {
-            let Some(s) = layout::find_space(doc, space) else {
-                return false;
-            };
-            let Some(tabs) = s["tabs"].as_array_mut() else {
-                return false;
-            };
-            let Some(ti) = tabs.iter().position(|t| t["id"].as_str() == Some(tab)) else {
-                return false;
-            };
-            if !layout::remove(&mut tabs[ti]["root"], local_id) {
-                return false;
-            }
-            let mut left = Vec::new();
-            layout::terminals(&tabs[ti]["root"], &mut left);
-            if left.is_empty() {
-                tabs.remove(ti);
-            }
-            if tabs.is_empty() {
-                let spaces = layout::spaces_mut(doc);
-                spaces.retain(|x| x["id"].as_str() != Some(space));
-            }
-            true
-        });
+        self.edit_doc(on, |doc| unplace_in(doc, space, tab, local_id));
+    }
+
+    /// Shows an ephemeral session on its own, without putting it in a tab (or
+    /// leaving for another machine's tab). The tab you were in comes back with
+    /// `prefix n/p`, or by picking any tab.
+    fn open_ephemeral(&mut self, address: &str) {
+        self.peek = Some(address.to_string());
+        self.zoomed = None;
+        self.predict.clear();
+        self.attention.remove(address);
+        self.relayout();
     }
 
     fn adopt(&mut self, term_index: usize) {
         let t = self.terms[term_index].clone();
+        if t.ephemeral {
+            return self.open_ephemeral(&t.address);
+        }
         let on = t.on.clone();
         let id = unqualify(&on, &t.address).to_string();
         let new_tab = layout::tab("", &id);
@@ -3125,6 +3287,13 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     fn confirmed(&mut self, what: Confirm) {
         match what {
             Confirm::ClosePane(address) => {
+                if self.peek.as_deref() == Some(address.as_str()) {
+                    // In no tab: ending it is all (it is removed once it exits).
+                    self.kill(&address);
+                    self.peek = None;
+                    self.relayout();
+                    return;
+                }
                 let Some(c) = self.current.clone() else {
                     return;
                 };
@@ -3175,6 +3344,33 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 }
 
+/// Removes a terminal's block from its tab in a layout doc; drops the tab (and
+/// the space) when nothing is left. False when it was not there.
+fn unplace_in(doc: &mut Value, space: &str, tab: &str, local_id: &str) -> bool {
+    let Some(s) = layout::find_space(doc, space) else {
+        return false;
+    };
+    let Some(tabs) = s["tabs"].as_array_mut() else {
+        return false;
+    };
+    let Some(ti) = tabs.iter().position(|t| t["id"].as_str() == Some(tab)) else {
+        return false;
+    };
+    if !layout::remove(&mut tabs[ti]["root"], local_id) {
+        return false;
+    }
+    let mut left = Vec::new();
+    layout::terminals(&tabs[ti]["root"], &mut left);
+    if left.is_empty() {
+        tabs.remove(ti);
+    }
+    if tabs.is_empty() {
+        let spaces = layout::spaces_mut(doc);
+        spaces.retain(|x| x["id"].as_str() != Some(space));
+    }
+    true
+}
+
 fn contains(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
@@ -3210,6 +3406,40 @@ mod tests {
         // A program asking to read the clipboard gets nothing.
         p.process(b"\x1b]52;c;?\x07");
         assert!(p.callbacks_mut().pending.is_none());
+    }
+
+    #[test]
+    fn ephemeral_sessions_are_known_by_their_label() {
+        assert!(is_ephemeral(&json!({"ephemeral": "1"})));
+        assert!(is_ephemeral(&json!({"ephemeral": "true", "x": "y"})));
+        assert!(!is_ephemeral(&json!({"ephemeral": "0"})));
+        assert!(!is_ephemeral(&json!({})));
+        assert!(!is_ephemeral(&Value::Null));
+        let t = Term::from_json(
+            &json!({"address": "pi/t4", "state": "live", "labels": {"ephemeral": "1"}}),
+        );
+        assert!(t.ephemeral);
+    }
+
+    #[test]
+    fn an_ended_session_leaves_its_tab_and_empty_ones_go() {
+        let mut first = layout::tab("", "t1");
+        layout::split(&mut first["root"], "t1", "t2", "row");
+        let mut doc = layout::empty_doc();
+        let sp = layout::space("work", "", first);
+        let (space, tab) = (
+            sp["id"].as_str().unwrap().to_string(),
+            sp["tabs"][0]["id"].as_str().unwrap().to_string(),
+        );
+        layout::spaces_mut(&mut doc).push(sp);
+        assert!(unplace_in(&mut doc, &space, &tab, "t2"));
+        let mut left = Vec::new();
+        layout::terminals(&doc["spaces"][0]["tabs"][0]["root"], &mut left);
+        assert_eq!(left, vec!["t1".to_string()]);
+        assert!(!unplace_in(&mut doc, &space, &tab, "t9"));
+        // The last one: the tab and its space go too.
+        assert!(unplace_in(&mut doc, &space, &tab, "t1"));
+        assert_eq!(doc["spaces"].as_array().map(Vec::len), Some(0));
     }
 
     fn test_pane() -> Pane {

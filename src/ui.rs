@@ -149,7 +149,8 @@ fn fitted<'a>(
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let navigating = app.mode == Mode::Navigate;
     let inner_w = area.width.saturating_sub(2) as usize;
-    let current = app.current.clone();
+    // An ephemeral session shown: no tab is the current one.
+    let current = app.current.clone().filter(|_| app.peek.is_none());
     let focused = app.focused();
     let mut selected = None;
     let mut current_row = None;
@@ -367,11 +368,19 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
                 " unplaced · enter adds a tab",
                 Style::new().fg(th().dim).add_modifier(Modifier::ITALIC),
             ))),
+            Row::EphemeralHeader => ListItem::new(Line::from(Span::styled(
+                " ephemeral · in no tab",
+                Style::new().fg(th().dim).add_modifier(Modifier::ITALIC),
+            ))),
             Row::Loose(i) => {
                 if navigating && row_i == app.nav_cursor {
                     selected = Some(row_i);
                 }
                 let t = &app.terms[*i];
+                let shown = app.peek.as_deref() == Some(t.address.as_str());
+                if shown {
+                    current_row = Some(row_i);
+                }
                 let (glyph, color) = status_style(&t.status, t.live);
                 let waiting = app.waiting(&t.address);
                 let line = fitted(
@@ -380,7 +389,11 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
                         Span::styled(format!("{glyph} "), Style::new().fg(color)),
                     ],
                     &t.display(),
-                    Style::new().fg(if waiting { th().fg } else { th().dim }),
+                    if shown {
+                        Style::new().fg(th().orange).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new().fg(if waiting { th().fg } else { th().dim })
+                    },
                     if waiting {
                         wait_tag(&t.status)
                     } else {
@@ -711,7 +724,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         _ => Span::styled(" hc ", Style::new().fg(th().ink).bg(th().dim)),
     };
     let mut spans = vec![mode, Span::raw(" ")];
-    if let Some((s, t)) = app.current_tab() {
+    if let Some(p) = &app.peek {
+        let machine = app.machine_name(&app.term(p).and_then(|t| t.on.clone()));
+        spans.push(Span::styled(
+            format!("{machine} › ephemeral · prefix n: back "),
+            Style::new().fg(th().orange),
+        ));
+    } else if let Some((s, t)) = app.current_tab() {
         let ti = s.tabs.iter().position(|x| x.id == t.id).unwrap_or(0);
         spans.push(Span::styled(
             format!(

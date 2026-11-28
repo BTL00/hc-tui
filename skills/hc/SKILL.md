@@ -42,3 +42,19 @@ windows; hc-tui and the apps share one layout.
   other work.
 - Never run `hc server stop` or `hc server restart` unless the user asks: it
   affects every terminal. Experiments use their own `HC_SESSION`.
+
+## Ephemeral sessions
+
+A session meant to end when its job is done (a helper agent, a check, a
+one-off command, on this machine or another) is an ephemeral session: label it
+`ephemeral=1` and start it with `--rm`, so hc removes it once it exits.
+
+```bash
+hc run --bg --rm --label ephemeral=1 --name check-build --on vps -- <program> <args>
+hc kill check-build        # as soon as its job is done
+```
+
+hc-tui shows ephemeral sessions under their machine, in no tab, and removes a
+tab still holding one after it ended. Do not open spaces or tabs for them
+(no `herdr-app do tab.new`). End every ephemeral session you started before
+you finish; leave everything else alone.
