@@ -262,8 +262,10 @@ fn snapshot(size: Option<&str>) -> Result<()> {
 fn pump_for(app: &mut app::App, rx: &mpsc::Receiver<hc::Incoming>, d: Duration) {
     let until = std::time::Instant::now() + d;
     while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
-        if let Ok(msg) = rx.recv_timeout(left.min(Duration::from_millis(20))) {
-            app.incoming(msg);
+        match rx.recv_timeout(left.min(Duration::from_millis(20))) {
+            Ok(msg) => app.incoming(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         app.tick();
     }

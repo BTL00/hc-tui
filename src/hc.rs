@@ -167,10 +167,10 @@ type Pending = Arc<Mutex<HashMap<u64, Waiter>>>;
 
 /// The framed connection: RPC calls plus attach streams.
 pub struct Conn {
-    writer: Arc<Mutex<ChildStdin>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     pending: Pending,
     next_id: AtomicU64,
-    child: Mutex<Child>,
+    child: Mutex<Option<Child>>,
     /// What the core said in `hello`.
     pub hello: Value,
 }
@@ -211,7 +211,10 @@ impl Conn {
                         if let Some(id) = msg.get("id").and_then(Value::as_u64)
                             && (msg.get("result").is_some() || msg.get("error").is_some())
                         {
-                            let waiter = thread_pending.lock().unwrap().remove(&id);
+                            let waiter = thread_pending
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&id);
                             match waiter {
                                 Some(Waiter::Blocking(w)) => {
                                     let _ = w.send(msg);
@@ -249,12 +252,28 @@ impl Conn {
         });
 
         Ok(Conn {
-            writer: Arc::new(Mutex::new(stdin)),
+            writer: Arc::new(Mutex::new(Box::new(stdin))),
             pending,
             next_id: AtomicU64::new(1),
-            child: Mutex::new(child),
+            child: Mutex::new(Some(child)),
             hello,
         })
+    }
+
+    #[cfg(test)]
+    pub fn dummy() -> Conn {
+        Conn {
+            writer: Arc::new(Mutex::new(Box::new(std::io::sink()))),
+            pending: Arc::default(),
+            next_id: AtomicU64::new(1),
+            child: Mutex::new(None),
+            hello: json!({"core": {"name": "this-pc"}}),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     pub fn send(&self, channel: u32, kind: u8, payload: &[u8]) {
@@ -269,10 +288,22 @@ impl Conn {
     /// not hold up the others.
     pub fn call_async(&self, method: &str, params: Value) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.pending.lock().unwrap().insert(id, Waiter::Post);
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, Waiter::Post);
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send(0, DATA, req.to_string().as_bytes());
         id
+    }
+
+    /// Drops the waiter for a `call_async` we stopped waiting on, so its late
+    /// reply is discarded and `pending` does not grow.
+    pub fn cancel_async(&self, id: u64) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
     }
 
     /// One JSON-RPC call; waits for its reply.
@@ -281,12 +312,15 @@ impl Conn {
         let (tx, rx) = mpsc::channel();
         self.pending
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .insert(id, Waiter::Blocking(tx));
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.send(0, DATA, req.to_string().as_bytes());
         let reply = rx.recv_timeout(CALL_TIMEOUT).map_err(|_| {
-            self.pending.lock().unwrap().remove(&id);
+            self.pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
             anyhow!("{method}: no answer from the core")
         })?;
         match reply.get("error") {
@@ -298,7 +332,9 @@ impl Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        if let Ok(mut c) = self.child.lock() {
+        if let Ok(mut c) = self.child.lock()
+            && let Some(mut c) = c.take()
+        {
             let _ = c.kill();
         }
     }

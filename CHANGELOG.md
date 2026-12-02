@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.4
 
 - **A slow or unreachable machine no longer freezes hc-tui.** Every change any terminal reported (agents
   report several a second) made hc-tui read the terminal list and each machine's layout while drawing and

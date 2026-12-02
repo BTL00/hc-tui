@@ -260,8 +260,8 @@ impl Selection {
 }
 
 pub struct Pane {
-    /// Its attach stream; 0 while the attach is still on its way.
-    pub channel: u32,
+    /// Its attach stream; None while the attach is still on its way.
+    pub channel: Option<u32>,
     pub parser: vt100::Parser<Clip>,
     /// Clipboard requests before this moment are the history replayed on attach.
     pub live_from: Instant,
@@ -294,7 +294,7 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 impl Pane {
     fn new(parser: vt100::Parser<Clip>, size: (u16, u16)) -> Pane {
         Pane {
-            channel: 0,
+            channel: None,
             parser,
             live_from: Instant::now() + Duration::from_millis(ATTACH_QUIET_MS),
             size,
@@ -307,9 +307,9 @@ impl Pane {
         }
     }
 
-    /// Attached and not ended: frames can go on its channel.
-    pub fn ready(&self) -> bool {
-        self.ended.is_none() && self.channel != 0
+    /// Attached and not ended: the channel frames can go on.
+    pub fn live_channel(&self) -> Option<u32> {
+        self.ended.is_none().then_some(self.channel).flatten()
     }
 
     /// How long its attach has been on its way.
@@ -457,10 +457,10 @@ pub struct App {
     pub selection: Option<Selection>,
     /// Sidebar rows on screen and the list's scroll offset, as last drawn.
     pub sidebar_view: std::cell::Cell<(Rect, usize)>,
-    /// The offset the wheel scrolled the sidebar to, kept while the row you
-    /// are on (`sidebar_at`, as last drawn) stays the same.
+    /// The offset the wheel scrolled the sidebar to, kept while the active
+    /// target (`sidebar_at`, as last drawn) stays the same.
     pub sidebar_scroll: std::cell::Cell<Option<usize>>,
-    pub sidebar_at: std::cell::Cell<Option<usize>>,
+    pub sidebar_at: std::cell::RefCell<SidebarAnchor>,
     /// Where the settings popup was drawn, for clicks.
     pub settings_view: std::cell::Cell<Rect>,
     pub settings: Settings,
@@ -489,7 +489,9 @@ pub struct App {
     /// How long each machine took to answer last.
     latency: HashMap<String, Duration>,
     /// When events last changed a terminal's facts (newer than a list asked before).
-    patched: HashMap<String, Instant>,
+    patched: HashMap<String, feed::Patched>,
+    /// Terminals we spawned locally, kept if an older in-flight list replies first.
+    spawned: HashMap<String, Instant>,
     /// `--attach`, waiting for the model to come in.
     pending_goto: Option<String>,
     /// Never attach panes (`--probe`: watch the model only, touch no terminal).
@@ -501,8 +503,9 @@ pub struct App {
     /// Terminals seen as ephemeral; a tab still holding one after it ended is
     /// tidied up (`clean_ended_ephemeral`).
     ephemeral_known: HashSet<String>,
-    /// Machines whose layout is being tidied now, or failed to be (and when).
-    cleaning: HashSet<Option<String>>,
+    /// Machines whose layout is being tidied now (call id, started at), or
+    /// failed to be (and when).
+    cleaning: HashMap<Option<String>, (u64, Instant)>,
     clean_failed: HashMap<Option<String>, Instant>,
     doc_errors: Vec<String>,
     /// Terminals that stopped (turn done, blocked, error) since you last looked.
@@ -519,6 +522,16 @@ pub struct App {
     focus_claim: Option<(u32, Instant)>,
 }
 
+/// What the sidebar is currently highlighting: tab, focused pane, or peek.
+/// Used to reset manual wheel scroll only when the user actually moves, not
+/// when rows above shift due to background tree updates.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SidebarAnchor {
+    pub current: Option<TabRef>,
+    pub focused: Option<String>,
+    pub peek: Option<String>,
+}
+
 /// A cursor position is shown once it has held this long (cursor: steady).
 pub const CURSOR_STEADY: Duration = Duration::from_millis(60);
 
@@ -531,6 +544,16 @@ enum Job {
     Attach(String),
     /// A layout written in the background: the machine and the value written.
     DocSet(Option<String>, Value),
+}
+
+/// Result of applying an edit to a layout document.
+enum Edit {
+    /// Changed the document; write it back.
+    Applied,
+    /// Target was found, but the edit is a valid no-op (e.g. resize floor).
+    Noop,
+    /// Target was not found in this copy; re-read from the core if cached.
+    Missing,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -578,7 +601,7 @@ impl App {
             selection: None,
             sidebar_view: std::cell::Cell::new((Rect::default(), 0)),
             sidebar_scroll: std::cell::Cell::new(None),
-            sidebar_at: std::cell::Cell::new(None),
+            sidebar_at: std::cell::RefCell::new(SidebarAnchor::default()),
             settings_view: std::cell::Cell::new(Rect::default()),
             settings: Settings::default(),
             copy_view: std::cell::Cell::new(Rect::default()),
@@ -594,12 +617,13 @@ impl App {
             seen: HashMap::new(),
             latency: HashMap::new(),
             patched: HashMap::new(),
+            spawned: HashMap::new(),
             pending_goto: None,
             no_attach: false,
             ephemeral: Vec::new(),
             peek: None,
             ephemeral_known: HashSet::new(),
-            cleaning: HashSet::new(),
+            cleaning: HashMap::new(),
             clean_failed: HashMap::new(),
             doc_errors: Vec::new(),
             attention: HashSet::new(),
@@ -712,6 +736,12 @@ impl App {
             if let Some(t) = p.held_until() {
                 due = due.min(t);
             }
+            if let Some((_, _, at)) = p.attaching {
+                due = due.min(at + feed::GIVE_UP);
+            }
+        }
+        for (_, at) in self.cleaning.values() {
+            due = due.min(*at + feed::GIVE_UP);
         }
         let t = self.cursor_track.get();
         if t.shown != t.want {
@@ -750,8 +780,10 @@ impl App {
             if self.list_feed.settled() && self.doc_feeds.values().all(Feed::settled) {
                 break;
             }
-            if let Ok(msg) = rx.recv_timeout(Duration::from_millis(20)) {
-                self.incoming(msg);
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => self.incoming(msg),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     }
@@ -775,15 +807,29 @@ impl App {
         }
     }
 
-    /// Sends the calls that are due.
+    /// Sends the calls that are due, and expires timed-out async calls.
     fn pump(&mut self) {
         let now = Instant::now();
+        let mut timed_out = false;
+        if let Some(id) = self.list_feed.give_up(now) {
+            self.jobs.remove(&id);
+            self.conn.cancel_async(id);
+            timed_out = true;
+        }
         if self.list_feed.ready(now) {
             let id = self.conn.call_async("terminal.list", json!({}));
             self.jobs.insert(id, Job::List);
             self.list_feed.sent(id, now);
         }
         for (on, f) in self.doc_feeds.iter_mut() {
+            if let Some(id) = f.give_up(now) {
+                self.jobs.remove(&id);
+                self.conn.cancel_async(id);
+                if let (Some(m), Some(took)) = (on, f.took) {
+                    self.latency.insert(m.clone(), took);
+                }
+                timed_out = true;
+            }
             if f.ready(now) {
                 let id = self
                     .conn
@@ -791,6 +837,35 @@ impl App {
                 self.jobs.insert(id, Job::Doc(on.clone()));
                 f.sent(id, now);
             }
+        }
+        let expired_clean: Vec<(Option<String>, u64)> = self
+            .cleaning
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) >= feed::GIVE_UP)
+            .map(|(on, (id, _))| (on.clone(), *id))
+            .collect();
+        for (on, id) in expired_clean {
+            self.cleaning.remove(&on);
+            self.jobs.remove(&id);
+            self.conn.cancel_async(id);
+            self.clean_failed.insert(on.clone(), now);
+            self.want_doc(on, Duration::ZERO);
+        }
+        for (address, p) in self.panes.iter_mut() {
+            if let Some((id, _, at)) = p.attaching
+                && now.duration_since(at) >= feed::GIVE_UP
+            {
+                p.attaching = None;
+                p.ended = Some("terminal.attach: no answer".into());
+                self.jobs.remove(&id);
+                self.conn.cancel_async(id);
+                if let Some((m, _)) = address.split_once('/') {
+                    self.latency.insert(m.to_string(), now.duration_since(at));
+                }
+            }
+        }
+        if timed_out {
+            self.model_changed();
         }
     }
 
@@ -841,7 +916,9 @@ impl App {
             }
             Job::Attach(address) => return self.attached(id, &address, result),
             Job::DocSet(on, value) => {
-                self.cleaning.remove(&on);
+                if self.cleaning.get(&on).is_some_and(|(want, _)| *want == id) {
+                    self.cleaning.remove(&on);
+                }
                 match result {
                     Ok(r) => {
                         let version = r["version"].as_u64().unwrap_or(0);
@@ -865,7 +942,7 @@ impl App {
     /// hand. Only where the list is complete: a machine that did not answer
     /// keeps its terminals as they were. Written in the background.
     fn clean_ended_ephemeral(&mut self) {
-        if self.list_feed.fresh.is_none() || self.ephemeral_known.is_empty() {
+        if self.no_attach || self.list_feed.fresh.is_none() || self.ephemeral_known.is_empty() {
             return;
         }
         let now = Instant::now();
@@ -899,7 +976,7 @@ impl App {
                 .clean_failed
                 .get(&on)
                 .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(30));
-            if self.cleaning.contains(&on) || recently_failed {
+            if self.cleaning.contains_key(&on) || recently_failed {
                 continue;
             }
             let Some((version, mut value)) = self.docs.get(&on).cloned() else {
@@ -915,7 +992,7 @@ impl App {
                     json!({"name": layout::DOC, "on": on, "value": value, "version": version}),
                 );
                 self.jobs.insert(id, Job::DocSet(on.clone(), value));
-                self.cleaning.insert(on);
+                self.cleaning.insert(on, (id, now));
             }
         }
         // Forget the ones that are gone and placed nowhere.
@@ -955,15 +1032,41 @@ impl App {
         self.docs
             .retain(|on, _| on.as_ref().is_none_or(|m| shown.contains(m)));
         self.cut.retain(|m, _| connected.contains(m));
+        let drop_clean: Vec<(Option<String>, u64)> = self
+            .cleaning
+            .iter()
+            .filter(|(on, _)| !on.as_ref().is_none_or(|m| connected.contains(m)))
+            .map(|(on, (id, _))| (on.clone(), *id))
+            .collect();
+        for (on, id) in drop_clean {
+            self.cleaning.remove(&on);
+            self.jobs.remove(&id);
+            self.conn.cancel_async(id);
+        }
         for m in connected {
             if !self.doc_feeds.contains_key(&Some(m.clone())) {
                 self.want_doc(Some(m.clone()), Duration::ZERO);
             }
             if !was.contains(&m) {
-                // Back: panes whose streams ended while it was away attach again.
+                // Back: panes whose streams ended or got stuck attaching while
+                // it was away attach again.
                 let prefix = format!("{m}/");
-                self.panes
-                    .retain(|a, p| !(a.starts_with(&prefix) && p.ended.is_some()));
+                let stale_panes: Vec<String> = self
+                    .panes
+                    .iter()
+                    .filter(|(a, p)| {
+                        a.starts_with(&prefix) && (p.ended.is_some() || p.attaching.is_some())
+                    })
+                    .map(|(a, _)| a.clone())
+                    .collect();
+                for a in stale_panes {
+                    if let Some(p) = self.panes.remove(&a)
+                        && let Some((id, _, _)) = p.attaching
+                    {
+                        self.jobs.remove(&id);
+                        self.conn.cancel_async(id);
+                    }
+                }
             }
         }
     }
@@ -998,8 +1101,10 @@ impl App {
             .collect();
         let took = now.duration_since(sent);
         let (mut terms, cut) = feed::merge_list(&self.terms, fresh, &connected, &connecting, took);
+        feed::keep_spawned(&mut terms, &self.terms, &self.spawned, sent);
         feed::keep_patched(&mut terms, &self.terms, &self.patched, sent);
-        self.patched.retain(|_, at| *at > sent);
+        self.spawned.retain(|_, at| *at > sent);
+        self.patched.retain(|_, p| p.any_after(sent));
         for m in &connected {
             if cut.contains(m) {
                 let since = self.seen.get(m).copied().unwrap_or(sent);
@@ -1077,11 +1182,11 @@ impl App {
         for t in self.terms.iter().filter(|t| t.ephemeral) {
             self.ephemeral_known.insert(t.address.clone());
         }
-        if let Some(p) = &self.peek
-            && self.term(p).is_none_or(|t| !t.live)
+        if let Some(p) = self.peek.clone()
+            && self.term(&p).is_none_or(|t| !t.live)
         {
             self.say(format!("ephemeral session {p} ended"));
-            self.peek = None;
+            self.leave_peek();
         }
         self.clean_ended_ephemeral();
         self.track_attention();
@@ -1143,14 +1248,17 @@ impl App {
                 let s = &ev.data["status"];
                 t.status = s["state"].as_str().unwrap_or("").to_string();
                 t.app = s["app"].as_str().unwrap_or("").to_string();
+                self.patched.entry(address.clone()).or_default().status = Some(Instant::now());
             }
             "title" => match ev.data["title"].as_str() {
-                Some(title) => t.title = title.to_string(),
+                Some(title) => {
+                    t.title = title.to_string();
+                    self.patched.entry(address.clone()).or_default().title = Some(Instant::now());
+                }
                 None => return,
             },
             _ => return,
         }
-        self.patched.insert(address.clone(), Instant::now());
         self.track_attention();
     }
 
@@ -1279,6 +1387,11 @@ impl App {
             rows.extend(self.loose.iter().map(|&i| Row::Loose(i)));
         }
         self.rows = rows;
+        if self.rows.is_empty() {
+            self.nav_cursor = 0;
+        } else {
+            self.nav_cursor = self.nav_cursor.min(self.rows.len() - 1);
+        }
     }
 
     pub fn tab(&self, r: &TabRef) -> Option<(&Space, &Tab)> {
@@ -1361,9 +1474,9 @@ impl App {
         for a in gone {
             // One still attaching is closed when its answer comes (`attached`).
             if let Some(p) = self.panes.remove(&a)
-                && p.ready()
+                && let Some(ch) = p.live_channel()
             {
-                self.conn.send(p.channel, hc::CLOSE, &[]);
+                self.conn.send(ch, hc::CLOSE, &[]);
             }
         }
         for (address, rect) in self.placed.clone() {
@@ -1373,8 +1486,8 @@ impl App {
                     if p.size != size {
                         p.size = size;
                         p.parser.set_size(nz(size.1), nz(size.0));
-                        if p.ready() {
-                            self.conn.send(p.channel, hc::RESIZE, &resize_payload(size));
+                        if let Some(ch) = p.live_channel() {
+                            self.conn.send(ch, hc::RESIZE, &resize_payload(size));
                         }
                     }
                 }
@@ -1400,19 +1513,17 @@ impl App {
     /// program would redraw each time.
     fn claim_focus(&mut self, address: &str, typing: bool) {
         // Still attaching: said when the attach is answered.
-        let Some(p) = self.panes.get(address).filter(|p| p.ready()) else {
+        let Some(ch) = self.panes.get(address).and_then(Pane::live_channel) else {
             return;
         };
         let now = Instant::now();
         let again = match self.focus_claim {
-            Some((channel, at)) if channel == p.channel => {
-                typing && now.duration_since(at) > FOCUS_AGAIN
-            }
+            Some((channel, at)) if channel == ch => typing && now.duration_since(at) > FOCUS_AGAIN,
             _ => true,
         };
         if again {
-            self.conn.send(p.channel, hc::FOCUS, &[1]);
-            self.focus_claim = Some((p.channel, now));
+            self.conn.send(ch, hc::FOCUS, &[1]);
+            self.focus_claim = Some((ch, now));
         }
     }
 
@@ -1455,7 +1566,7 @@ impl App {
         }
         match (result, channel) {
             (Ok(_), Some(c)) => {
-                p.channel = c;
+                p.channel = Some(c);
                 // The history replay starts now, however long the attach took.
                 p.live_from = Instant::now() + Duration::from_millis(ATTACH_QUIET_MS);
                 if p.size != asked {
@@ -1477,15 +1588,15 @@ impl App {
     pub fn incoming(&mut self, msg: Incoming) {
         match msg {
             Incoming::Stream { channel, data } => {
-                self.conn
-                    .send(channel, hc::CREDIT, &(data.len() as u32).to_le_bytes());
                 let focused = self.focused();
                 let mut copied = None;
                 if let Some((address, p)) = self
                     .panes
                     .iter_mut()
-                    .find(|(_, p)| p.channel == channel && p.ended.is_none())
+                    .find(|(_, p)| p.live_channel() == Some(channel))
                 {
+                    self.conn
+                        .send(channel, hc::CREDIT, &(data.len() as u32).to_le_bytes());
                     p.feed(&data, self.settings.sync_redraws);
                     if focused.as_deref() == Some(address.as_str()) {
                         self.predict.reconcile(p.parser.screen());
@@ -1504,7 +1615,7 @@ impl App {
                 if let Some(p) = self
                     .panes
                     .values_mut()
-                    .find(|p| p.channel == channel && p.ended.is_none())
+                    .find(|p| p.live_channel() == Some(channel))
                 {
                     p.ended = Some(
                         reason
@@ -1524,8 +1635,8 @@ impl App {
 
     pub fn shutdown(&mut self) {
         for (_, p) in self.panes.drain() {
-            if p.ready() {
-                self.conn.send(p.channel, hc::CLOSE, &[]);
+            if let Some(ch) = p.live_channel() {
+                self.conn.send(ch, hc::CLOSE, &[]);
             }
         }
     }
@@ -1535,8 +1646,8 @@ impl App {
         let Some(p) = self.panes.get_mut(address).filter(|p| p.ended.is_none()) else {
             return;
         };
-        if p.channel != 0 {
-            self.conn.send(p.channel, hc::DATA, bytes);
+        if let Some(ch) = p.channel {
+            self.conn.send(ch, hc::DATA, bytes);
         } else if p.queued.len() + bytes.len() <= QUEUED_MAX {
             p.queued.extend_from_slice(bytes);
         }
@@ -1635,7 +1746,7 @@ impl App {
             self.selection = None;
             // Typing brings a scrolled-back pane to the bottom again.
             p.parser.screen_mut().set_scrollback(0);
-            if p.channel != 0 {
+            if p.channel.is_some() {
                 // Nothing to predict on before its screen has come.
                 self.predict.typed(bytes, p.parser.screen());
             }
@@ -2161,7 +2272,8 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                     (0..3).for_each(|_| self.navigate_key(key));
                 } else {
                     let last = self.rows.len().saturating_sub(side.height as usize);
-                    let next = if up { offset.saturating_sub(3) } else { offset + 3 };
+                    let cur = self.sidebar_scroll.get().unwrap_or(offset).min(last);
+                    let next = if up { cur.saturating_sub(3) } else { cur + 3 };
                     self.sidebar_scroll.set(Some(next.min(last)));
                 }
             }
@@ -2208,9 +2320,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         let Some(p) = self.panes.get_mut(address) else {
             return;
         };
-        if !p.ready() {
+        let Some(ch) = p.live_channel() else {
             return;
-        }
+        };
         let screen = p.parser.screen();
         let (mode, encoding) = (
             screen.mouse_protocol_mode(),
@@ -2221,7 +2333,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         let own_select = m.left_press() && m.alt();
         if mode != vt100::MouseProtocolMode::None && !own_select {
             if let Some(bytes) = keys::encode_mouse(&m, col, row, mode, encoding) {
-                self.conn.send(p.channel, hc::DATA, &bytes);
+                self.conn.send(ch, hc::DATA, &bytes);
             }
             return;
         }
@@ -2248,7 +2360,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 (true, true) => b"\x1bOA",
                 (false, true) => b"\x1bOB",
             };
-            self.conn.send(p.channel, hc::DATA, &key.repeat(3));
+            self.conn.send(ch, hc::DATA, &key.repeat(3));
             return;
         }
         let now = screen.scrollback();
@@ -2338,9 +2450,15 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         }
         let (space, tab) = (c.space.clone(), c.tab.clone());
         let d = d.clone();
-        self.edit_doc(&c.on, |doc| {
-            layout::find_tab(doc, &space, &tab)
-                .is_some_and(|t| layout::set_split(&mut t["root"], &d, cells))
+        self.edit_doc(&c.on, |doc| match layout::find_tab(doc, &space, &tab) {
+            Some(t) => {
+                if layout::set_split(&mut t["root"], &d, cells) {
+                    Edit::Applied
+                } else {
+                    Edit::Noop
+                }
+            }
+            None => Edit::Missing,
         });
     }
 
@@ -2390,6 +2508,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
             }
             Detach => self.quit = true,
             Zoom => {
+                if self.peek.is_some() {
+                    return;
+                }
                 self.zoomed = if self.zoomed.is_some() {
                     None
                 } else {
@@ -2433,6 +2554,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 }
             }
             RenameTab => {
+                if self.peek.is_some() {
+                    return self.say("an ephemeral session is in no tab");
+                }
                 let name = self
                     .current_tab()
                     .map(|(_, t)| t.name.clone())
@@ -2440,16 +2564,25 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 self.mode = Mode::Prompt(Prompt::RenameTab, name);
             }
             CloseTab => {
+                if self.peek.is_some() {
+                    return self.say("an ephemeral session is in no tab (ctrl+b x closes it)");
+                }
                 if let Some(c) = self.current.clone() {
                     self.mode = Mode::Confirm(Confirm::CloseTab(c));
                 }
             }
             NewWorkspace => {
                 // Starts on the machine you are looking at; tab picks another.
-                let on = self.current.as_ref().and_then(|c| c.on.clone());
+                let on = self
+                    .focused()
+                    .and_then(|f| self.term(&f).and_then(|t| t.on.clone()))
+                    .or_else(|| self.current.as_ref().and_then(|c| c.on.clone()));
                 self.mode = Mode::Prompt(Prompt::NewWorkspace(on), String::new());
             }
             RenameWorkspace => {
+                if self.peek.is_some() {
+                    return self.say("an ephemeral session is in no workspace");
+                }
                 let name = self
                     .current_tab()
                     .map(|(s, _)| s.name.clone())
@@ -2457,6 +2590,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 self.mode = Mode::Prompt(Prompt::RenameWorkspace, name);
             }
             CloseWorkspace => {
+                if self.peek.is_some() {
+                    return self.say("an ephemeral session is in no workspace");
+                }
                 if let Some(c) = self.current.clone() {
                     self.mode = Mode::Confirm(Confirm::CloseWorkspace(c.on, c.space));
                 }
@@ -2561,8 +2697,18 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         })
     }
 
-    fn step_tab(&mut self, delta: isize) {
+    fn leave_peek(&mut self) -> bool {
         if self.peek.take().is_some() {
+            self.zoomed = None;
+            self.predict.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn step_tab(&mut self, delta: isize) {
+        if self.leave_peek() {
             // Back to the tab you were in.
             self.relayout();
             return;
@@ -2621,12 +2767,10 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
 
     // ----- layout edits ---------------------------------------------------
 
-    /// Reads the machine's layout fresh, applies `f`, writes it back (retrying
-    /// on a version conflict, as the Herdr app does), then refreshes.
     /// Changes `on`'s layout. Starts from the copy last read (one round trip
     /// less to a slow machine); the core's version check catches a copy that
     /// is out of date, and then it is read again.
-    fn edit_doc(&mut self, on: &Option<String>, mut f: impl FnMut(&mut Value) -> bool) -> bool {
+    fn edit_doc(&mut self, on: &Option<String>, mut f: impl FnMut(&mut Value) -> Edit) -> bool {
         let mut cached = self.docs.get(on).cloned();
         for _ in 0..3 {
             let from_cache = cached.is_some();
@@ -2647,12 +2791,16 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
             } else {
                 value
             };
-            if !f(&mut value) {
-                if from_cache {
-                    // Maybe only our copy lacks what it looks for.
-                    continue;
+            match f(&mut value) {
+                Edit::Applied => {}
+                Edit::Noop => return false,
+                Edit::Missing => {
+                    if from_cache {
+                        // Maybe only our copy lacks what it looks for.
+                        continue;
+                    }
+                    return false;
                 }
-                return false;
             }
             match self.conn.call(
                 "doc.set",
@@ -2704,6 +2852,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         term.address = qualify(on, &id);
         term.on = on.clone();
         if self.term(&term.address).is_none() {
+            self.spawned.insert(term.address.clone(), Instant::now());
             self.terms.push(term);
         }
         self.want_list();
@@ -2716,7 +2865,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 
     fn new_tab(&mut self) {
-        if self.peek.take().is_some() {
+        if self.leave_peek() {
             // The new tab goes beside the tab you were in, not the ephemeral session.
             self.relayout();
         }
@@ -2735,13 +2884,13 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         let space = c.space.clone();
         if self.edit_doc(&c.on, |doc| {
             let Some(s) = layout::find_space(doc, &space) else {
-                return false;
+                return Edit::Missing;
             };
             if !s["tabs"].is_array() {
                 s["tabs"] = json!([]);
             }
             s["tabs"].as_array_mut().unwrap().push(new_tab.clone());
-            true
+            Edit::Applied
         }) {
             self.activate(TabRef {
                 on: c.on.clone(),
@@ -2767,7 +2916,10 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
 
     fn new_workspace(&mut self, name: String, on: Option<String>) {
         // The focused pane's folder only means something on its own machine.
-        let here = self.current.as_ref().is_some_and(|c| c.on == on);
+        let focused_on = self
+            .focused()
+            .and_then(|f| self.term(&f).map(|t| t.on.clone()));
+        let here = focused_on.is_some_and(|m| m == on);
         let home = || {
             std::env::var("USERPROFILE")
                 .or_else(|_| std::env::var("HOME"))
@@ -2790,7 +2942,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         let space_id = sp["id"].as_str().unwrap_or("").to_string();
         if self.edit_doc(&on, |doc| {
             layout::spaces_mut(doc).push(sp.clone());
-            true
+            Edit::Applied
         }) {
             self.activate(TabRef {
                 on: on.clone(),
@@ -2818,8 +2970,13 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         let (space, tab) = (c.space.clone(), c.tab.clone());
         self.zoomed = None;
         if self.edit_doc(&c.on, |doc| {
-            layout::find_tab(doc, &space, &tab)
+            if layout::find_tab(doc, &space, &tab)
                 .is_some_and(|t| layout::split(&mut t["root"], &target, &id, axis))
+            {
+                Edit::Applied
+            } else {
+                Edit::Missing
+            }
         }) {
             self.set_focus(&qualify(&c.on, &id));
             self.relayout();
@@ -2839,9 +2996,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         self.edit_doc(&c.on, |doc| match layout::find_tab(doc, &space, &tab) {
             Some(t) => {
                 layout::swap(&mut t["root"], &a, &b);
-                true
+                Edit::Applied
             }
-            None => false,
+            None => Edit::Missing,
         });
     }
 
@@ -2861,16 +3018,28 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         };
         let target = unqualify(&c.on, &f).to_string();
         let (space, tab) = (c.space.clone(), c.tab.clone());
-        self.edit_doc(&c.on, |doc| {
-            layout::find_tab(doc, &space, &tab)
-                .is_some_and(|t| layout::resize(&mut t["root"], &target, axis, delta))
+        self.edit_doc(&c.on, |doc| match layout::find_tab(doc, &space, &tab) {
+            Some(t) => {
+                if layout::resize(&mut t["root"], &target, axis, delta) {
+                    Edit::Applied
+                } else {
+                    Edit::Noop
+                }
+            }
+            None => Edit::Missing,
         });
     }
 
     /// Removes a terminal's block from its tab; drops the tab (and the space)
     /// when nothing is left.
     fn unplace(&mut self, on: &Option<String>, space: &str, tab: &str, local_id: &str) {
-        self.edit_doc(on, |doc| unplace_in(doc, space, tab, local_id));
+        self.edit_doc(on, |doc| {
+            if unplace_in(doc, space, tab, local_id) {
+                Edit::Applied
+            } else {
+                Edit::Missing
+            }
+        });
     }
 
     /// Shows an ephemeral session on its own, without putting it in a tab (or
@@ -2918,11 +3087,11 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                         }
                         s["tabs"].as_array_mut().unwrap().push(new_tab.clone());
                     }
-                    None => return false,
+                    None => return Edit::Missing,
                 },
                 None => layout::spaces_mut(doc).push(fresh.clone()),
             }
-            true
+            Edit::Applied
         }) {
             self.activate(TabRef {
                 on,
@@ -2974,6 +3143,14 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
     }
 
     fn navigate_key(&mut self, key: Key) {
+        if self.rows.is_empty() {
+            self.nav_cursor = 0;
+            if matches!(key, Key::Esc | Key::Ctrl('[') | Key::Char('q')) {
+                self.mode = Mode::Normal;
+            }
+            return;
+        }
+        self.nav_cursor = self.nav_cursor.min(self.rows.len() - 1);
         let selectable = |r: &Row| matches!(r, Row::Tab(..) | Row::Pane(..) | Row::Loose(_));
         let step = |app: &App, from: usize, down: bool| -> usize {
             let mut i = from;
@@ -2995,14 +3172,21 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
             }
         };
         if !self.rows.get(self.nav_cursor).is_some_and(selectable) {
-            self.nav_cursor = step(self, self.nav_cursor, true);
+            let next = step(self, self.nav_cursor, true);
+            self.nav_cursor = if self.rows.get(next).is_some_and(selectable) {
+                next
+            } else {
+                step(self, self.nav_cursor, false)
+            };
         }
         match key {
             Key::Char('j') | Key::Down => self.nav_cursor = step(self, self.nav_cursor, true),
             Key::Char('k') | Key::Up => self.nav_cursor = step(self, self.nav_cursor, false),
             Key::PageDown | Key::PageUp => {
                 // A sidebar's height at a time, less one row to keep your place.
-                let page = (self.sidebar_view.get().0.height as usize).saturating_sub(1).max(1);
+                let page = (self.sidebar_view.get().0.height as usize)
+                    .saturating_sub(1)
+                    .max(1);
                 let down = key == Key::PageDown;
                 let from = self.nav_cursor;
                 while self.nav_cursor.abs_diff(from) < page {
@@ -3077,6 +3261,18 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         }
     }
 
+    /// Section header in the goto picker (`prefix g`).
+    pub fn picker_section(&self, term: &Term) -> String {
+        if let Some(p) = self.place_of(&term.address) {
+            return p.rsplit_once(" › ").map(|x| x.0.to_string()).unwrap_or(p);
+        }
+        if term.ephemeral {
+            format!("{} · ephemeral", self.machine_name(&term.on))
+        } else {
+            "unplaced".into()
+        }
+    }
+
     pub fn picker_matches(&self) -> Vec<usize> {
         let Mode::Picker { query, filter, .. } = &self.mode else {
             return Vec::new();
@@ -3092,7 +3288,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                     Some('d') => t.status == "done",
                     _ => true,
                 };
-                let place = self.place_of(&t.address).unwrap_or_default();
+                let place = self
+                    .place_of(&t.address)
+                    .unwrap_or_else(|| self.picker_section(t));
                 let text = format!(
                     "{} {} {} {} {}",
                     t.display(),
@@ -3106,8 +3304,12 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
             })
             .collect();
         out.sort_by_key(|&i| {
-            self.place_of(&self.terms[i].address)
-                .unwrap_or_else(|| "~".into())
+            let t = &self.terms[i];
+            match self.place_of(&t.address) {
+                Some(p) => (0u8, p),
+                None if t.ephemeral => (1u8, self.picker_section(t)),
+                None => (2u8, "~".into()),
+            }
         });
         out
     }
@@ -3195,10 +3397,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
             Key::Char(c @ ('b' | 'w' | 'i' | 'd')) => filter = Some(c),
             Key::Char('a') => filter = None,
             Key::Left | Key::Right => {
-                let place = |i: usize| {
-                    self.place_of(&self.terms[i].address)
-                        .map(|p| p.rsplit_once(" › ").map(|x| x.0.to_string()).unwrap_or(p))
-                };
+                let place = |i: usize| self.picker_section(&self.terms[i]);
                 if let Some(&cur) = matches.get(pos) {
                     let here = place(cur);
                     let target = if key == Key::Right {
@@ -3286,9 +3485,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 self.edit_doc(&c.on, |doc| match layout::find_tab(doc, &c.space, &c.tab) {
                     Some(t) => {
                         t["name"] = Value::String(text.clone());
-                        true
+                        Edit::Applied
                     }
-                    None => false,
+                    None => Edit::Missing,
                 });
             }
             Prompt::NewWorkspace(on) => {
@@ -3303,9 +3502,9 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 self.edit_doc(&c.on, |doc| match layout::find_space(doc, &c.space) {
                     Some(s) => {
                         s["name"] = Value::String(text.clone());
-                        true
+                        Edit::Applied
                     }
-                    None => false,
+                    None => Edit::Missing,
                 });
             }
         }
@@ -3329,14 +3528,20 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 if self.peek.as_deref() == Some(address.as_str()) {
                     // In no tab: ending it is all (it is removed once it exits).
                     self.kill(&address);
-                    self.peek = None;
+                    self.leave_peek();
                     self.relayout();
                     return;
                 }
+                self.kill(&address);
                 let Some(c) = self.current.clone() else {
                     return;
                 };
-                self.kill(&address);
+                if !self
+                    .tab(&c)
+                    .is_some_and(|(_, t)| t.terminals.iter().any(|a| a == &address))
+                {
+                    return;
+                }
                 let id = unqualify(&c.on, &address).to_string();
                 self.zoomed = None;
                 self.unplace(&c.on, &c.space, &c.tab, &id);
@@ -3352,12 +3557,12 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 let (space, tab) = (r.space.clone(), r.tab.clone());
                 self.edit_doc(&r.on, |doc| {
                     let Some(s) = layout::find_space(doc, &space) else {
-                        return false;
+                        return Edit::Missing;
                     };
                     if let Some(tabs) = s["tabs"].as_array_mut() {
                         tabs.retain(|t| t["id"].as_str() != Some(tab.as_str()));
                     }
-                    true
+                    Edit::Applied
                 });
             }
             Confirm::CloseWorkspace(on, space) => {
@@ -3372,7 +3577,7 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
                 }
                 self.edit_doc(&on, |doc| {
                     layout::spaces_mut(doc).retain(|s| s["id"].as_str() != Some(space.as_str()));
-                    true
+                    Edit::Applied
                 });
             }
         }
@@ -3533,5 +3738,199 @@ mod tests {
         assert!(sel.covers(1, 9) && !sel.covers(2, 3));
         let text = p.screen().contents_between(a.0, a.1, b.0, b.1 + 1);
         assert_eq!(text, "abcdefghijklmno\nxyz");
+    }
+
+    fn dummy_term(address: &str, ephemeral: bool) -> Term {
+        Term {
+            address: address.into(),
+            on: address.split_once('/').map(|(m, _)| m.to_string()),
+            name: None,
+            title: String::new(),
+            cwd: "/tmp".into(),
+            status: "idle".into(),
+            app: String::new(),
+            live: true,
+            ephemeral,
+        }
+    }
+
+    #[test]
+    fn navigate_does_not_panic_when_rows_shrink() {
+        let mut app = App::new(Conn::dummy(), false);
+        app.terms = vec![dummy_term("t1", false), dummy_term("t2", false)];
+        app.rows = vec![Row::Rule, Row::Loose(0), Row::Loose(1)];
+        app.mode = Mode::Navigate;
+        app.nav_cursor = 20; // stale cursor after rows shrank
+        app.navigate_key(Key::Up);
+        assert!(app.nav_cursor < app.rows.len());
+        app.nav_cursor = 20;
+        app.navigate_key(Key::PageUp);
+        assert!(app.nav_cursor < app.rows.len());
+        app.nav_cursor = 20;
+        app.navigate_key(Key::Left);
+        assert!(app.nav_cursor < app.rows.len());
+        app.rows.clear();
+        app.navigate_key(Key::Up);
+        assert_eq!(app.nav_cursor, 0);
+        app.navigate_key(Key::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn batched_sidebar_wheel_events_accumulate() {
+        let mut app = App::new(Conn::dummy(), false);
+        app.rows = (0..30).map(|_| Row::Gap).collect();
+        app.sidebar_view.set((Rect::new(0, 0, 20, 10), 0));
+        let wheel_down = keys::Mouse {
+            code: 65,
+            x: 5,
+            y: 5,
+            release: false,
+        };
+        app.mouse_event(wheel_down);
+        app.mouse_event(wheel_down);
+        assert_eq!(app.sidebar_scroll.get(), Some(6));
+    }
+
+    #[test]
+    fn sidebar_scroll_holds_when_rows_above_shift_and_nav_keeps_viewport() {
+        let mut app = App::new(Conn::dummy(), false);
+        app.no_attach = true;
+        let tabs: Vec<Tab> = (0..20)
+            .map(|i| Tab {
+                id: format!("tb{i}"),
+                name: format!("tab-{i}"),
+                root: layout::tab("", &format!("t{i}"))["root"].clone(),
+                terminals: vec![format!("t{i}")],
+            })
+            .collect();
+        app.terms = (0..20)
+            .map(|i| dummy_term(&format!("t{i}"), false))
+            .collect();
+        app.spaces = vec![Space {
+            on: None,
+            id: "sp1".into(),
+            name: "work".into(),
+            folder: String::new(),
+            tabs,
+        }];
+        app.current = Some(TabRef {
+            on: None,
+            space: "sp1".into(),
+            tab: "tb15".into(),
+        });
+        app.rebuild_rows();
+        let backend = ratatui::backend::TestBackend::new(80, 12);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+
+        // Scroll manually to top and then insert a row above the current tab.
+        app.sidebar_scroll.set(Some(0));
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        assert_eq!(app.sidebar_view.get().1, 0);
+        app.rows.insert(1, Row::Gap);
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        assert_eq!(app.sidebar_scroll.get(), Some(0));
+        assert_eq!(app.sidebar_view.get().1, 0);
+
+        // In Navigate mode, moving up within the visible viewport keeps offset steady.
+        app.rebuild_rows();
+        app.mode = Mode::Navigate;
+        app.nav_cursor = 18;
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        let offset_before = app.sidebar_view.get().1;
+        assert!(offset_before > 0);
+        app.navigate_key(Key::Up);
+        term.draw(|f| crate::ui::draw(f, &app)).unwrap();
+        assert_eq!(app.sidebar_view.get().1, offset_before);
+    }
+
+    #[test]
+    fn peek_blocks_tab_and_workspace_actions_and_groups_picker() {
+        let mut app = App::new(Conn::dummy(), false);
+        app.no_attach = true;
+        let t1 = dummy_term("t1", false);
+        let eph = dummy_term("vps/t9", true);
+        app.terms = vec![t1, eph];
+        app.spaces = vec![Space {
+            on: None,
+            id: "sp1".into(),
+            name: "work".into(),
+            folder: String::new(),
+            tabs: vec![Tab {
+                id: "tb1".into(),
+                name: "main".into(),
+                root: layout::tab("main", "t1")["root"].clone(),
+                terminals: vec!["t1".into()],
+            }],
+        }];
+        app.current = Some(TabRef {
+            on: None,
+            space: "sp1".into(),
+            tab: "tb1".into(),
+        });
+        assert_eq!(app.picker_section(&app.terms[1]), "vps · ephemeral");
+        app.open_ephemeral("vps/t9");
+        app.action(Action::Zoom);
+        assert!(app.zoomed.is_none());
+        app.action(Action::CloseTab);
+        assert_eq!(app.mode, Mode::Normal);
+        app.action(Action::RenameTab);
+        assert_eq!(app.mode, Mode::Normal);
+        app.action(Action::CloseWorkspace);
+        assert_eq!(app.mode, Mode::Normal);
+        app.action(Action::RenameWorkspace);
+        assert_eq!(app.mode, Mode::Normal);
+        app.step_tab(1);
+        assert!(app.peek.is_none());
+    }
+
+    #[test]
+    fn read_only_mode_skips_ephemeral_cleanup_and_pump_expires_async_calls() {
+        let mut app = App::new(Conn::dummy(), false);
+        app.no_attach = true;
+        app.list_feed.fresh = Some(Instant::now());
+        app.ephemeral_known.insert("t9".into());
+        let doc = layout::space("work", "", layout::tab("eph", "t9"));
+        let space_id = doc["id"].as_str().unwrap().to_string();
+        let tab_id = doc["tabs"][0]["id"].as_str().unwrap().to_string();
+        app.docs.insert(None, (1, json!({"spaces": [doc]})));
+        app.spaces = vec![Space {
+            on: None,
+            id: space_id,
+            name: "work".into(),
+            folder: String::new(),
+            tabs: vec![Tab {
+                id: tab_id,
+                name: "eph".into(),
+                root: layout::tab("eph", "t9")["root"].clone(),
+                terminals: vec!["t9".into()],
+            }],
+        }];
+        app.clean_ended_ephemeral();
+        assert!(app.cleaning.is_empty());
+        assert_eq!(app.conn.pending_len(), 0);
+
+        // Simulate expired cleaning and attaching calls; pump() evicts both.
+        let expired = Instant::now() - feed::GIVE_UP - Duration::from_secs(1);
+        let clean_id = app.conn.call_async("doc.set", json!({}));
+        app.jobs
+            .insert(clean_id, Job::DocSet(Some("vps".into()), Value::Null));
+        app.cleaning.insert(Some("vps".into()), (clean_id, expired));
+        let attach_id = app.conn.call_async("terminal.attach", json!({}));
+        app.jobs.insert(attach_id, Job::Attach("vps/t1".into()));
+        let mut pane = test_pane();
+        pane.attaching = Some((attach_id, (30, 5), expired));
+        app.panes.insert("vps/t1".into(), pane);
+        assert_eq!(app.conn.pending_len(), 2);
+
+        app.pump();
+        assert!(app.cleaning.is_empty());
+        assert!(app.clean_failed.contains_key(&Some("vps".into())));
+        assert!(app.panes["vps/t1"].ended.is_some());
+        assert!(app.panes["vps/t1"].attaching.is_none());
+        assert!(!app.jobs.contains_key(&clean_id));
+        assert!(!app.jobs.contains_key(&attach_id));
+        assert_eq!(app.conn.pending_len(), 0);
     }
 }

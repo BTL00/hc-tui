@@ -4,6 +4,7 @@
 
 use crate::app::{
     ATTACH_NOTE_AFTER, App, CURSOR_STEADY, Confirm, CopyItem, Mode, Pane, Prompt, Row,
+    SidebarAnchor,
 };
 use crate::feed::Health;
 use crate::keys::HELP;
@@ -422,18 +423,34 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     // A tree taller than the sidebar: keep the tab you are in on screen.
     let height = inner.height as usize;
     let last = app.rows.len().saturating_sub(height);
-    // Where the wheel left the list holds until you are somewhere else.
-    if navigating || app.sidebar_at.replace(current_row) != current_row {
+    // Where the wheel left the list holds until the active tab/pane/peek changes
+    // (not merely when rows above shift due to background tree updates).
+    let anchor = SidebarAnchor {
+        current: current.clone(),
+        focused: focused.clone(),
+        peek: app.peek.clone(),
+    };
+    let anchor_changed = {
+        let mut prev = app.sidebar_at.borrow_mut();
+        if *prev != anchor {
+            *prev = anchor;
+            true
+        } else {
+            false
+        }
+    };
+    if navigating || anchor_changed {
         app.sidebar_scroll.set(None);
     }
-    if selected.is_none() {
-        if let Some(offset) = app.sidebar_scroll.get() {
-            *state.offset_mut() = offset.min(last);
-        } else if let Some(at) = current_row
-            && at >= height
-        {
-            *state.offset_mut() = (at + 1 - height).min(last);
-        }
+    if selected.is_some() {
+        // Keep the previous viewport steady while moving the cursor inside it.
+        *state.offset_mut() = app.sidebar_view.get().1.min(last);
+    } else if let Some(offset) = app.sidebar_scroll.get() {
+        *state.offset_mut() = offset.min(last);
+    } else if let Some(at) = current_row
+        && at >= height
+    {
+        *state.offset_mut() = (at + 1 - height).min(last);
     }
     f.render_stateful_widget(list, area, &mut state);
     app.sidebar_view.set((inner, state.offset()));
@@ -442,7 +459,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .map(|e| format!("layout unavailable: {e}"))
         .collect();
-    if app.spaces.is_empty() && app.loose.is_empty() {
+    if app.spaces.is_empty() && app.loose.is_empty() && app.ephemeral.is_empty() {
         notes.push("no workspaces yet · ctrl+b c".into());
     }
     if !notes.is_empty() {
@@ -608,7 +625,14 @@ fn draw_pane(f: &mut Frame, app: &App, address: &str, pane: &Pane, area: Rect, f
     let attaching = pane
         .attaching_for()
         .filter(|t| *t >= ATTACH_NOTE_AFTER)
-        .map(|t| format!("attaching… {}s", t.as_secs()));
+        .map(|t| {
+            let s = t.as_secs();
+            if s == 0 {
+                "attaching…".into()
+            } else {
+                format!("attaching… {s}s")
+            }
+        });
     if let Some(why) = pane.ended.clone().or(attaching) {
         let name = app
             .term(address)
@@ -886,14 +910,7 @@ fn draw_picker(f: &mut Frame, app: &App, area: Rect) {
     for &i in &matches {
         let t = &app.terms[i];
         let place = app.place_of(&t.address);
-        let section = place
-            .as_ref()
-            .map(|p| {
-                p.rsplit_once(" › ")
-                    .map(|x| x.0.to_string())
-                    .unwrap_or(p.clone())
-            })
-            .unwrap_or_else(|| "unplaced".into());
+        let section = app.picker_section(t);
         if last.as_ref() != Some(&section) {
             items.push(ListItem::new(Line::from(Span::styled(
                 format!(" {section}"),

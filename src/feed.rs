@@ -68,18 +68,28 @@ impl Feed {
         Some(self.earliest().map_or(due, |e| e.max(due)))
     }
 
+    /// If the call out now has waited for `GIVE_UP`, abandons it and returns
+    /// its id (so the caller can drop its waiter), scheduling a retry after
+    /// the slow-answer pause.
+    pub fn give_up(&mut self, now: Instant) -> Option<u64> {
+        let (id, at) = self.inflight?;
+        if now.duration_since(at) < GIVE_UP {
+            return None;
+        }
+        self.inflight = None;
+        self.error = Some("no answer".into());
+        self.took = Some(now.duration_since(at));
+        self.answered_at = Some(now);
+        self.due.get_or_insert(now);
+        Some(id)
+    }
+
     /// Whether to send the call now (then say `sent`). Gives up on a call
     /// that has been out for `GIVE_UP`, and asks again.
     pub fn ready(&mut self, now: Instant) -> bool {
-        if let Some((_, at)) = self.inflight {
-            if now.duration_since(at) < GIVE_UP {
-                return false;
-            }
-            self.inflight = None;
-            self.error = Some("no answer".into());
-            self.took = Some(now.duration_since(at));
-            self.answered_at = Some(now);
-            self.due.get_or_insert(now);
+        let _ = self.give_up(now);
+        if self.inflight.is_some() {
+            return false;
         }
         self.next_at().is_some_and(|at| now >= at)
     }
@@ -178,12 +188,16 @@ pub fn merge_list(
     let mut keep: Vec<&String> = connecting.iter().collect();
     for m in connected {
         let answered = new.iter().any(|t| t.on.as_deref() == Some(m));
-        if !answered && took >= LIST_CUT {
+        let had = old.iter().any(|t| t.on.as_deref() == Some(m));
+        if !answered && had && took >= LIST_CUT {
             keep.push(m);
             cut.push(m.clone());
         }
     }
     for m in keep {
+        if new.iter().any(|t| t.on.as_deref() == Some(m.as_str())) {
+            continue;
+        }
         new.extend(
             old.iter()
                 .filter(|t| t.on.as_deref() == Some(m.as_str()))
@@ -193,21 +207,62 @@ pub fn merge_list(
     (new, cut)
 }
 
+/// When events last changed a terminal's facts (per field, so a title event
+/// does not overwrite a newer status from `terminal.list`, or vice versa).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Patched {
+    pub status: Option<Instant>,
+    pub title: Option<Instant>,
+}
+
+impl Patched {
+    pub fn any_after(&self, sent: Instant) -> bool {
+        self.status.is_some_and(|at| at > sent) || self.title.is_some_and(|at| at > sent)
+    }
+}
+
 /// Terminal facts changed by events after a list call went out are newer than
-/// that list's: keep them. `patched` says when each terminal was last patched.
+/// that list's: keep them. `patched` says when each field was last patched.
 pub fn keep_patched(
     terms: &mut [Term],
     old: &[Term],
-    patched: &HashMap<String, Instant>,
+    patched: &HashMap<String, Patched>,
     sent: Instant,
 ) {
     for t in terms.iter_mut() {
-        if patched.get(&t.address).is_some_and(|&at| at > sent)
+        let Some(p) = patched.get(&t.address) else {
+            continue;
+        };
+        let keep_status = p.status.is_some_and(|at| at > sent);
+        let keep_title = p.title.is_some_and(|at| at > sent);
+        if (keep_status || keep_title)
             && let Some(o) = old.iter().find(|o| o.address == t.address)
         {
-            t.status = o.status.clone();
-            t.app = o.app.clone();
-            t.title = o.title.clone();
+            if keep_status {
+                t.status = o.status.clone();
+                t.app = o.app.clone();
+            }
+            if keep_title {
+                t.title = o.title.clone();
+            }
+        }
+    }
+}
+
+/// Terminals spawned after a list call went out are not in that list yet:
+/// keep them until a newer list arrives.
+pub fn keep_spawned(
+    terms: &mut Vec<Term>,
+    old: &[Term],
+    spawned: &HashMap<String, Instant>,
+    sent: Instant,
+) {
+    for (address, &at) in spawned {
+        if at > sent
+            && !terms.iter().any(|t| &t.address == address)
+            && let Some(o) = old.iter().find(|o| &o.address == address)
+        {
+            terms.push(o.clone());
         }
     }
 }
@@ -339,18 +394,56 @@ mod tests {
     }
 
     #[test]
-    fn newer_event_facts_win_over_an_older_list() {
+    fn empty_healthy_machine_is_not_marked_cut_when_another_is_slow() {
+        let old = vec![term("t1", "idle"), term("pi/t9", "working")];
+        let new = vec![term("t1", "done")];
+        let connected = vec!["pi".to_string(), "vps".to_string()];
+        let (terms, cut) = merge_list(&old, new, &connected, &[], Duration::from_secs(3));
+        assert_eq!(cut, vec!["pi".to_string()]);
+        assert_eq!(terms.len(), 2);
+    }
+
+    #[test]
+    fn newer_event_facts_win_over_an_older_list_per_field() {
         let t0 = Instant::now();
-        let old = vec![term("t1", "done")];
-        let mut new = vec![term("t1", "working"), term("t2", "idle")];
+        let mut old_t1 = term("t1", "done");
+        old_t1.title = "old title".into();
+        let old = vec![old_t1];
+        let mut new_t1 = term("t1", "working");
+        new_t1.title = "new title".into();
+        let mut new = vec![new_t1, term("t2", "idle")];
         let mut patched = HashMap::new();
-        patched.insert("t1".to_string(), t0 + Duration::from_millis(50));
+        patched.insert(
+            "t1".to_string(),
+            Patched {
+                status: Some(t0 + Duration::from_millis(50)),
+                title: None,
+            },
+        );
         keep_patched(&mut new, &old, &patched, t0);
+        // Status came from the newer event; title was not patched so the list's newer title survives.
         assert_eq!(new[0].status, "done");
+        assert_eq!(new[0].title, "new title");
         // A list asked for after the event has the newer facts itself.
         let mut new = vec![term("t1", "idle")];
         keep_patched(&mut new, &old, &patched, t0 + Duration::from_millis(60));
         assert_eq!(new[0].status, "idle");
+    }
+
+    #[test]
+    fn recently_spawned_terminal_survives_an_older_list() {
+        let t0 = Instant::now();
+        let old = vec![term("t1", "idle"), term("pi/t2", "idle")];
+        let mut new = vec![term("t1", "working")];
+        let mut spawned = HashMap::new();
+        spawned.insert("pi/t2".to_string(), t0 + Duration::from_millis(50));
+        keep_spawned(&mut new, &old, &spawned, t0);
+        assert_eq!(new.len(), 2);
+        assert_eq!(new[1].address, "pi/t2");
+        // Once a list asked for after the spawn returns without it, it is not re-added.
+        let mut newer = vec![term("t1", "working")];
+        keep_spawned(&mut newer, &old, &spawned, t0 + Duration::from_millis(60));
+        assert_eq!(newer.len(), 1);
     }
 
     #[test]
