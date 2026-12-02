@@ -17,6 +17,10 @@
   list comes.
 - Splitting or adding a tab changes the layout from the copy already read (one round trip less to that
   machine; a copy that is out of date is read again).
+- **Scroll the sidebar.** The wheel over the sidebar scrolls a list taller than the window, 3 rows a notch,
+  without changing the tab you are in; the list stays there until you go to another tab. In sidebar
+  navigation (`prefix w`) PgUp/PgDn move a screenful, `g`/Home and `G`/End go to the first and last row,
+  and the wheel moves the cursor.
 - **Ephemeral sessions.** Terminals labelled `ephemeral=1` are listed under their machine in an
   "ephemeral" group instead of "unplaced". Opening one shows it on its own without adding a tab (before, it
   was put into a tab, possibly in another machine's workspace, and the tab stayed after it ended). A tab

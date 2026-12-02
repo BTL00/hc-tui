@@ -421,10 +421,19 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     let mut state = ListState::default().with_selected(selected);
     // A tree taller than the sidebar: keep the tab you are in on screen.
     let height = inner.height as usize;
-    if let (None, Some(at)) = (selected, current_row)
-        && at >= height
-    {
-        *state.offset_mut() = (at + 1 - height).min(app.rows.len().saturating_sub(height));
+    let last = app.rows.len().saturating_sub(height);
+    // Where the wheel left the list holds until you are somewhere else.
+    if navigating || app.sidebar_at.replace(current_row) != current_row {
+        app.sidebar_scroll.set(None);
+    }
+    if selected.is_none() {
+        if let Some(offset) = app.sidebar_scroll.get() {
+            *state.offset_mut() = offset.min(last);
+        } else if let Some(at) = current_row
+            && at >= height
+        {
+            *state.offset_mut() = (at + 1 - height).min(last);
+        }
     }
     f.render_stateful_widget(list, area, &mut state);
     app.sidebar_view.set((inner, state.offset()));

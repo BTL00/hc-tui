@@ -457,6 +457,10 @@ pub struct App {
     pub selection: Option<Selection>,
     /// Sidebar rows on screen and the list's scroll offset, as last drawn.
     pub sidebar_view: std::cell::Cell<(Rect, usize)>,
+    /// The offset the wheel scrolled the sidebar to, kept while the row you
+    /// are on (`sidebar_at`, as last drawn) stays the same.
+    pub sidebar_scroll: std::cell::Cell<Option<usize>>,
+    pub sidebar_at: std::cell::Cell<Option<usize>>,
     /// Where the settings popup was drawn, for clicks.
     pub settings_view: std::cell::Cell<Rect>,
     pub settings: Settings,
@@ -573,6 +577,8 @@ impl App {
             drag: None,
             selection: None,
             sidebar_view: std::cell::Cell::new((Rect::default(), 0)),
+            sidebar_scroll: std::cell::Cell::new(None),
+            sidebar_at: std::cell::Cell::new(None),
             settings_view: std::cell::Cell::new(Rect::default()),
             settings: Settings::default(),
             copy_view: std::cell::Cell::new(Rect::default()),
@@ -2145,9 +2151,19 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         }
         let (side, _) = self.sidebar_view.get();
         if self.sidebar && contains(side, m.x, m.y) {
+            let (_, offset) = self.sidebar_view.get();
             if m.left_press() {
-                let (_, offset) = self.sidebar_view.get();
                 self.sidebar_click(offset + (m.y - side.y) as usize);
+            } else if let Some(up) = m.wheel() {
+                if self.mode == Mode::Navigate {
+                    // The list follows the cursor here, so the wheel moves that.
+                    let key = if up { Key::Up } else { Key::Down };
+                    (0..3).for_each(|_| self.navigate_key(key));
+                } else {
+                    let last = self.rows.len().saturating_sub(side.height as usize);
+                    let next = if up { offset.saturating_sub(3) } else { offset + 3 };
+                    self.sidebar_scroll.set(Some(next.min(last)));
+                }
             }
             return;
         }
@@ -2984,6 +3000,29 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         match key {
             Key::Char('j') | Key::Down => self.nav_cursor = step(self, self.nav_cursor, true),
             Key::Char('k') | Key::Up => self.nav_cursor = step(self, self.nav_cursor, false),
+            Key::PageDown | Key::PageUp => {
+                // A sidebar's height at a time, less one row to keep your place.
+                let page = (self.sidebar_view.get().0.height as usize).saturating_sub(1).max(1);
+                let down = key == Key::PageDown;
+                let from = self.nav_cursor;
+                while self.nav_cursor.abs_diff(from) < page {
+                    let next = step(self, self.nav_cursor, down);
+                    if next == self.nav_cursor {
+                        break;
+                    }
+                    self.nav_cursor = next;
+                }
+            }
+            Key::Char('g') | Key::Home => {
+                if let Some(i) = self.rows.iter().position(selectable) {
+                    self.nav_cursor = i;
+                }
+            }
+            Key::Char('G') | Key::End => {
+                if let Some(i) = self.rows.iter().rposition(selectable) {
+                    self.nav_cursor = i;
+                }
+            }
             Key::Left | Key::Right | Key::Char('h') | Key::Char('l') => {
                 // First tab of the previous/next workspace, no wrapping.
                 let forward = matches!(key, Key::Right | Key::Char('l'));

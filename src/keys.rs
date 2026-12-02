@@ -235,7 +235,10 @@ pub const HELP: &[(&str, &str)] = &[
         "prefix N / W / D",
         "new (tab: machine) / rename / close workspace",
     ),
-    ("prefix w", "workspace navigation (sidebar)"),
+    (
+        "prefix w",
+        "sidebar: j/k, h/l workspace, pgup/pgdn, g/G ends, enter",
+    ),
     ("prefix g", "goto picker  (/ search, b w i d a filter)"),
     ("prefix a", "jump to the next agent waiting for you"),
     ("prefix b", "toggle sidebar"),
@@ -251,7 +254,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("prefix m", "toggle the mouse (off: select text natively)"),
     (
         "mouse",
-        "click tab/pane, wheel scrolls history, drag dividers, alt+drag selects",
+        "click tab/pane, wheel scrolls history or the sidebar, drag dividers, alt+drag selects",
     ),
     ("prefix q", "detach (everything keeps running)"),
     ("prefix ctrl+b", "send ctrl+b to the program"),
