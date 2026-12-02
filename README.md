@@ -93,7 +93,7 @@ Linux or macOS.
   OSC 111; if yours keeps the colour after you quit, turn it off.
 - **Unplaced terminals.** Terminals started with `hc run` that no layout shows are listed at the bottom
   of the sidebar; Enter puts one into a new tab.
-- **Ephemeral sessions.** A terminal labelled `ephemeral=1` (`hc run --bg --rm --label ephemeral=1 ...`, or
+- **Ephemeral sessions.** A terminal labelled `ephemeral=1` (`hc run --bg --label ephemeral=1 ...`, or
   herdr-mcp's `hc_run` with `ephemeral`) is a helper meant to end. It is listed under the machine it runs
   on, in no tab; Enter shows it on its own (`prefix n` goes back to your tab), and nothing is added to the
   layout. A tab still holding one after it ended loses it (and closes when nothing else is left).
