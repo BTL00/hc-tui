@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.5
+
+- **A new workspace on another machine starts in your home folder there.** hc-tui sent no folder for a
+  workspace on another machine, so its first shell started where that machine's core was started: on a
+  Windows machine that is `C:\WINDOWS\system32`. hc-tui now asks the machine for its home folder (once per
+  machine, at most 5 s) and starts the shell there, as it already did for workspaces on this machine. The
+  workspace's folder is set to it too, so a new tab with no pane to take a folder from starts there as well.
+
 ## 1.0.4
 
 - **A slow or unreachable machine no longer freezes hc-tui.** Every change any terminal reported (agents

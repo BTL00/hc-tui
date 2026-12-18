@@ -492,6 +492,8 @@ pub struct App {
     patched: HashMap<String, feed::Patched>,
     /// Terminals we spawned locally, kept if an older in-flight list replies first.
     spawned: HashMap<String, Instant>,
+    /// Other machines' home folders, asked once each (see `home`).
+    homes: HashMap<String, String>,
     /// `--attach`, waiting for the model to come in.
     pending_goto: Option<String>,
     /// Never attach panes (`--probe`: watch the model only, touch no terminal).
@@ -618,6 +620,7 @@ impl App {
             latency: HashMap::new(),
             patched: HashMap::new(),
             spawned: HashMap::new(),
+            homes: HashMap::new(),
             pending_goto: None,
             no_attach: false,
             ephemeral: Vec::new(),
@@ -2859,6 +2862,35 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
         Some(id)
     }
 
+    /// The home folder on `on`: where a shell starts when no pane says
+    /// otherwise. Another machine is asked once; an answer that did not come
+    /// is asked for again next time.
+    fn home_on(&mut self, on: &Option<String>) -> Option<String> {
+        let Some(machine) = on else {
+            return crate::home::local();
+        };
+        if let Some(known) = self.homes.get(machine) {
+            return Some(known.clone());
+        }
+        for argv in crate::home::probes() {
+            let asked = self.conn.call(
+                "machine.exec",
+                json!({"argv": argv, "on": machine, "timeout": 5}),
+            );
+            // A machine without that program refuses; the next probe is for it.
+            let Ok(r) = asked else { continue };
+            if r["code"] != 0 {
+                continue;
+            }
+            let out = crate::copy::b64decode(r["stdout"].as_str().unwrap_or(""));
+            if let Some(found) = crate::home::parse(&out) {
+                self.homes.insert(machine.clone(), found.clone());
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn focused_cwd(&self) -> Option<String> {
         let f = self.focused()?;
         self.term(&f).map(|t| t.cwd.clone())
@@ -2875,7 +2907,11 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
             return;
         };
         let folder = self.current_tab().map(|(s, _)| s.folder.clone());
-        let cwd = self.focused_cwd().or(folder);
+        let cwd = self
+            .focused_cwd()
+            .or(folder)
+            .filter(|c| !c.is_empty())
+            .or_else(|| self.home_on(&c.on));
         let Some(id) = self.spawn_shell(&c.on, cwd) else {
             return;
         };
@@ -2920,25 +2956,16 @@ grep -F -e '"type":"assistant"' -e '"type":"user"' "$pick" | grep -vF -e '"tool_
             .focused()
             .and_then(|f| self.term(&f).map(|t| t.on.clone()));
         let here = focused_on.is_some_and(|m| m == on);
-        let home = || {
-            std::env::var("USERPROFILE")
-                .or_else(|_| std::env::var("HOME"))
-                .ok()
-        };
         let cwd = self
             .focused_cwd()
-            .filter(|_| here)
-            .or_else(|| on.is_none().then(home).flatten());
+            .filter(|c| here && !c.is_empty())
+            .or_else(|| self.home_on(&on));
         let Some(id) = self.spawn_shell(&on, cwd.clone()) else {
             return;
         };
         let tab = layout::tab("", &id);
         let tab_id = tab["id"].as_str().unwrap_or("").to_string();
-        let mut sp = layout::space(&name, cwd.as_deref().unwrap_or(""), tab);
-        if on.is_some() {
-            // The folder is a path on that machine; we only know the shell's.
-            sp["folder"] = Value::String(String::new());
-        }
+        let sp = layout::space(&name, cwd.as_deref().unwrap_or(""), tab);
         let space_id = sp["id"].as_str().unwrap_or("").to_string();
         if self.edit_doc(&on, |doc| {
             layout::spaces_mut(doc).push(sp.clone());

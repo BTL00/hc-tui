@@ -5,6 +5,7 @@ mod app;
 mod copy;
 mod feed;
 mod hc;
+mod home;
 mod keys;
 mod layout;
 mod paste;
