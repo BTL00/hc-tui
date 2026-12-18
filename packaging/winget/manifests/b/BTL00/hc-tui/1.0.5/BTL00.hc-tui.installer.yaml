@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+PackageIdentifier: BTL00.hc-tui
+PackageVersion: 1.0.5
+InstallerType: zip
+NestedInstallerType: portable
+Commands:
+  - hc-tui
+ReleaseDate: 2026-12-18
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-x86_64-pc-windows-msvc.zip
+    InstallerSha256: FADF17BC3556393E251EB58A11B902C0655B8A93EF88A1A9634C60BE23E4CF09
+    NestedInstallerFiles:
+      - RelativeFilePath: hc-tui-v1.0.5-x86_64-pc-windows-msvc\hc-tui.exe
+        PortableCommandAlias: hc-tui
+  - Architecture: arm64
+    InstallerUrl: https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-aarch64-pc-windows-msvc.zip
+    InstallerSha256: 4B0AE54CAC7B89A50E7399EAC2365B512B69776492E018DE9EDCB0D4DA949A71
+    NestedInstallerFiles:
+      - RelativeFilePath: hc-tui-v1.0.5-aarch64-pc-windows-msvc\hc-tui.exe
+        PortableCommandAlias: hc-tui
+ManifestType: installer
+ManifestVersion: 1.28.0

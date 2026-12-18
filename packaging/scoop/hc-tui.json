@@ -1,19 +1,19 @@
 {
-    "version": "1.0.3",
+    "version": "1.0.5",
     "description": "Terminal UI for herdr-core: many coding agents in one terminal, see who is waiting for you",
     "homepage": "https://github.com/BTL00/hc-tui",
     "license": "Apache-2.0",
     "notes": "hc-tui needs herdr-core (hc) installed and its core running.",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/BTL00/hc-tui/releases/download/v1.0.3/hc-tui-v1.0.3-x86_64-pc-windows-msvc.zip",
-            "hash": "eb36ee1e7762c8445d0c278c82896fd5d83e8dd7a1a7eea74dd5a8e2869a5cb4",
-            "extract_dir": "hc-tui-v1.0.3-x86_64-pc-windows-msvc"
+            "url": "https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-x86_64-pc-windows-msvc.zip",
+            "hash": "fadf17bc3556393e251eb58a11b902c0655b8a93ef88a1a9634c60be23e4cf09",
+            "extract_dir": "hc-tui-v1.0.5-x86_64-pc-windows-msvc"
         },
         "arm64": {
-            "url": "https://github.com/BTL00/hc-tui/releases/download/v1.0.3/hc-tui-v1.0.3-aarch64-pc-windows-msvc.zip",
-            "hash": "2ffb347fbef5c92443365c3c2449eb87aab6b788471d69ef0589fec16eeaef36",
-            "extract_dir": "hc-tui-v1.0.3-aarch64-pc-windows-msvc"
+            "url": "https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-aarch64-pc-windows-msvc.zip",
+            "hash": "4b0ae54cac7b89a50e7399eac2365b512b69776492e018de9edcb0d4da949a71",
+            "extract_dir": "hc-tui-v1.0.5-aarch64-pc-windows-msvc"
         }
     },
     "bin": "hc-tui.exe",
