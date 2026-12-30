@@ -75,3 +75,13 @@ jobs:
         with:
           body_path: notes.md
           files: dist/*
+
+  # Pre-releases (v1.1.0-rc1) stay out of the package managers.
+  packaging:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    uses: ./.github/workflows/packaging.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      PACKAGING_TOKEN: ${{ secrets.PACKAGING_TOKEN }}

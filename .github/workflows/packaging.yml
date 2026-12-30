@@ -1,0 +1,106 @@
+name: packaging
+
+# Intent: after a release, update the Scoop file, the Homebrew tap and winget, with nothing to remember.
+# Constraints: the release must already exist, because the checksums are read from it. Commits to main
+#   with the workflow's own token. The tap and winget need the secret PACKAGING_TOKEN (a classic token
+#   with only the public_repo scope: wingetcreate does not accept fine-grained ones).
+# Boundary conditions: safe to run again for the same tag. Without the secret, the tap and winget are
+#   skipped with a warning. winget is skipped while the package is not accepted there yet, or when this
+#   version is already in or waiting. Tags other than vX.Y.Z stop at the first step.
+#
+# By hand: gh workflow run packaging.yml -f tag=v1.0.5
+on:
+  workflow_call:
+    inputs:
+      tag: { type: string, required: true }
+    secrets:
+      PACKAGING_TOKEN: { required: false }
+  workflow_dispatch:
+    inputs:
+      tag: { type: string, required: true, description: "Released tag, like v1.0.5" }
+
+permissions:
+  contents: write
+
+concurrency: packaging
+
+env:
+  TAG: ${{ inputs.tag }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  files:
+    runs-on: ubuntu-latest
+    env:
+      HAS_TOKEN: ${{ secrets.PACKAGING_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: update the package files
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$TAG is not a vX.Y.Z tag"; exit 1; }
+          gh release download "$TAG" --pattern '*.sha256' --dir "$RUNNER_TEMP/sums"
+          released="$(gh release view "$TAG" --json publishedAt --jq '.publishedAt[:10]')"
+          python3 packaging/bump.py "${TAG#v}" "$RUNNER_TEMP/sums" "$released"
+      - name: commit to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging
+          git diff --cached --quiet && { echo "nothing to commit"; exit 0; }
+          git commit -m "Packaging for ${TAG#v}"
+          git pull --rebase origin main
+          git push origin HEAD:main
+      - if: env.HAS_TOKEN != 'true'
+        run: echo "::warning::PACKAGING_TOKEN is not set, so the Homebrew tap and winget were not updated"
+      - if: env.HAS_TOKEN == 'true'
+        uses: actions/checkout@v5
+        with:
+          repository: BTL00/homebrew-tap
+          token: ${{ secrets.PACKAGING_TOKEN }}
+          path: tap
+      - name: update the Homebrew tap
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          cp packaging/homebrew/hc-tui.rb tap/Formula/hc-tui.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/hc-tui.rb
+          git diff --cached --quiet && { echo "nothing to commit"; exit 0; }
+          git commit -m "hc-tui ${TAG#v}"
+          git push
+
+  winget:
+    needs: files
+    runs-on: windows-latest
+    env:
+      WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.PACKAGING_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+      - name: open the winget pull request
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false  # exit codes are checked below
+          $version = $env:TAG.TrimStart('v')
+          if (-not $env:WINGET_CREATE_GITHUB_TOKEN) { "no PACKAGING_TOKEN, skipped"; exit 0 }
+
+          $published = gh api repos/microsoft/winget-pkgs/contents/manifests/b/BTL00/hc-tui --jq '.[].name' 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            if ("$published" -notmatch 'HTTP 404') { throw "could not ask winget-pkgs: $published" }
+            "::warning::BTL00.hc-tui is not in winget yet. Run this workflow again for $env:TAG once the first pull request is merged."
+            exit 0
+          }
+          if ($published -contains $version) { "$version is already in winget"; exit 0 }
+
+          $title = "New version: BTL00.hc-tui version $version"
+          $waiting = gh pr list -R microsoft/winget-pkgs --author BTL00 --state open --search 'hc-tui in:title' --json title --jq '.[].title'
+          if ($LASTEXITCODE -ne 0) { throw "could not list the open pull requests" }
+          if ($waiting -contains $title) { "a pull request for $version is already open"; exit 0 }
+
+          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          ./wingetcreate.exe submit --no-open --prtitle $title "packaging/winget/manifests/b/BTL00/hc-tui/$version"
+          if ($LASTEXITCODE -ne 0) { throw "wingetcreate failed with $LASTEXITCODE" }
