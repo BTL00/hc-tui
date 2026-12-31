@@ -2,27 +2,27 @@
 class HcTui < Formula
   desc "Terminal UI for herdr-core: many coding agents in one terminal"
   homepage "https://github.com/BTL00/hc-tui"
-  version "1.0.5"
+  version "1.0.6"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-aarch64-apple-darwin.tar.gz"
-      sha256 "e14e054218979324675ca9d547a2a948ba199e77b62b3fae8c4b2cb29c47e294"
+      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.6/hc-tui-v1.0.6-aarch64-apple-darwin.tar.gz"
+      sha256 "bf7c0ac5c7b54f35b8883b5c4a9e55cb11dcc8bb979979bd20ca85af3f2aac25"
     end
     on_intel do
-      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-x86_64-apple-darwin.tar.gz"
-      sha256 "5f8019f877803e47e6def20b7f615a7be3124dbfba39bf2d937a38037c8370f8"
+      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.6/hc-tui-v1.0.6-x86_64-apple-darwin.tar.gz"
+      sha256 "dd113ee365ce8c6a693b3e45d6c3aef68dcb20f5bb726b68489daa2ab2a42739"
     end
   end
   on_linux do
     on_arm do
-      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-aarch64-unknown-linux-musl.tar.gz"
-      sha256 "ea6f4ac2bb4108c88da298aad1d5bc043366a86481659dbfd9ab96938d471ea7"
+      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.6/hc-tui-v1.0.6-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "5ae423f8e1b742c9f70c5973d27ea4228077d726893e9d407081e59dcde13b65"
     end
     on_intel do
-      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.5/hc-tui-v1.0.5-x86_64-unknown-linux-musl.tar.gz"
-      sha256 "7dc7746f3b3d77da71f4204d20f081576a53593fafdb5e19d7eb637d161dcf88"
+      url "https://github.com/BTL00/hc-tui/releases/download/v1.0.6/hc-tui-v1.0.6-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "5388548165087decc4a032d598f24abe316160651f63b5ce0822b7e93988133b"
     end
   end
 
