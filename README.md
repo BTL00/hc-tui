@@ -187,6 +187,11 @@ programs' display queries. Layout changes go through `doc.get` / `doc.set` on th
 - Stacks and floating blocks from custom Herdr layouts are shown (the active child) but not editable.
 - The vt100 emulator covers what shells and coding agents use; exotic sequences and graphics are ignored.
 
+## Privacy
+
+hc-tui has no telemetry and sends nothing to its publisher. What it reads and where it goes is in
+[PRIVACY.md](PRIVACY.md).
+
 ## License
 
 Apache-2.0. Includes code adapted from herdr-core, herdr-app and herdr (Apache-2.0); see [NOTICE](NOTICE).
