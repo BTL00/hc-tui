@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.6
+
+- **Predictive echo no longer shows passwords.** Keys were drawn before the program had echoed anything, so a
+  password typed at a prompt that hides it (`sudo`, `ssh`, `read -s`) was visible until the screen changed
+  next, also on a fast link. Keys are now drawn ahead only after the program has echoed one on the same line.
+  Enter, control keys, arrows, another pane and text the program prints itself start that over. The first key
+  of a line therefore waits for the program; the ones after it show at once, as before.
+- A wrong guess no longer stays on the screen after fast typing with corrections on a slow link.
+
 ## 1.0.5
 
 - **A new workspace on another machine starts in your home folder there.** hc-tui sent no folder for a

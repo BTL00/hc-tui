@@ -57,7 +57,8 @@ Linux or macOS.
   is highlighted (`your turn`, `needs you`), counted on its workspace and in the status line;
   `ctrl+b a` jumps to the next one. Focusing the pane clears it.
 - **Predictive echo.** Printable keys show up immediately (underlined) and are reconciled with the
-  program's real echo, mosh-style. Toggle with `ctrl+b e`, or start with `--no-predict`.
+  program's real echo, mosh-style. It starts once the program has echoed a key on the line, so passwords
+  stay hidden. Toggle with `ctrl+b e`, or start with `--no-predict`.
 - **Mouse.** Click a tab or pane in the sidebar to go there, click a pane to focus it, drag a divider to
   resize, wheel to scroll a pane's history (typing jumps back down). Programs that use the mouse themselves
   (editors, htop) get the clicks and the wheel. `ctrl+b m` or `--no-mouse` turns it off so you can select
